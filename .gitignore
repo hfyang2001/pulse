@@ -1,0 +1,28 @@
+node_modules
+dist
+target
+src-tauri/target
+src-tauri/gen/schemas
+*.local
+.DS_Store
+
+# 本地开发日志与内部测试截图/调研资料（不上传到公开仓库，本地保留）
+.workbuddy/
+docs/
+
+# 本地临时调试辅助脚本
+scripts/_*
+scripts/inspect-db.cjs
+
+# 本地打包归档目录与密钥配置
+release-artifacts/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.db.bak
+*.db.auto.bak
+
+# 会话导出临时文件
+*.miora
