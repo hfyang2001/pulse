@@ -1,679 +1,421 @@
 <script lang="ts">
-  import { app } from "../store.svelte";
   import Icon from "./Icon.svelte";
-  import Select from "./Select.svelte";
-  import { fixAndFormatJson, escapeJsonString, unescapeJsonString, parseLenientJson } from "../jsonFix";
-  import { formatXmlText, xmlToJsonText, jsonToXmlText, escapeXml, unescapeXml, type ToolTextResult } from "../xmlTools";
-  import { parseMyBatisLogs, formatSqlText, type MyBatisSqlEntry } from "../mybatis";
+  import { TOOLS, TOOL_GROUPS, DEFAULT_TOOL_ID, filterTools, type ToolId, type ToolRole } from "../toolkit/catalog";
 
-  type ToolTab = "json" | "xml" | "mybatis";
-  let tab = $state<ToolTab>("json");
+  import EncodeToolPanel from "./tools/EncodeToolPanel.svelte";
+  import CryptoToolPanel from "./tools/CryptoToolPanel.svelte";
+  import JwtTool from "./tools/JwtTool.svelte";
+  import TimeTool from "./tools/TimeTool.svelte";
+  import CronTool from "./tools/CronTool.svelte";
+  import DiffTool from "./tools/DiffTool.svelte";
+  import RegexTool from "./tools/RegexTool.svelte";
+  import ConfigTool from "./tools/ConfigTool.svelte";
+  import SubnetTool from "./tools/SubnetTool.svelte";
+  import UuidPwdTool from "./tools/UuidPwdTool.svelte";
+  import JsonTool from "./tools/JsonTool.svelte";
+  import XmlTool from "./tools/XmlTool.svelte";
+  import MybatisTool from "./tools/MybatisTool.svelte";
 
-  // ===================== JSON 工具 =====================
-  type JsonMode = "fix" | "minify" | "escape" | "unescape";
-  let jsonMode = $state<JsonMode>("fix");
-  let jsonInput = $state("");
-  let jsonCandidateIndex = $state(0);
-  let lastJsonInput = "";
+  const LS_ACTIVE = "pulse.tools.active.v2";
 
-  const jsonResult = $derived(fixAndFormatJson(jsonInput, jsonCandidateIndex));
-  const candidateOptions = $derived(
-    jsonResult.candidates.map((c, i) => ({
-      value: String(i),
-      label: `第 ${i + 1} 段（${c.length > 26 ? c.slice(0, 26) + "…" : c}）`,
-    })),
+  function initialTool(): ToolId {
+    try {
+      const saved = localStorage.getItem(LS_ACTIVE) as ToolId | null;
+      if (saved && TOOLS.some((t) => t.id === saved)) return saved;
+    } catch { /* ignore */ }
+    return DEFAULT_TOOL_ID;
+  }
+
+  let activeId = $state<ToolId>(initialTool());
+  let query = $state("");
+  let roleFilter = $state<ToolRole | "全部">("全部");
+
+  const activeMeta = $derived(TOOLS.find((t) => t.id === activeId) ?? TOOLS[0]);
+  const filtered = $derived(filterTools(query, roleFilter));
+  const filteredIds = $derived(new Set(filtered.map((t) => t.id)));
+  const groupedFiltered = $derived(
+    TOOL_GROUPS.map((g) => ({ group: g, items: TOOLS.filter((t) => t.group === g.id && filteredIds.has(t.id)) })).filter((x) => x.items.length > 0),
   );
 
-  $effect(() => {
-    if (jsonInput !== lastJsonInput) {
-      lastJsonInput = jsonInput;
-      jsonCandidateIndex = 0;
-    }
-  });
-
-  const jsonOutput = $derived.by((): string => {
-    if (!jsonInput.trim()) return "";
-    if (jsonMode === "fix") return jsonResult.ok ? jsonResult.formatted : "";
-    if (jsonMode === "minify") {
-      try {
-        return JSON.stringify(JSON.parse(jsonInput.trim()));
-      } catch {
-        return JSON.stringify(parseLenientJson(jsonInput).value);
-      }
-    }
-    if (jsonMode === "escape") return escapeJsonString(jsonInput);
-    return unescapeJsonString(jsonInput);
-  });
-
-  const JSON_SAMPLE = `2026-12-29 10:25:01.223 [http-nio-8080-exec-5] INFO  c.example.OrderController - 收到下单请求 url=/api/buzz/getxxx?channel=wechat body={name: "张三(测试), age: 18, status: "OK", items: [{'sku':'SKU-001', qty:2,}, {'sku': 'SKU-002', qty: 1}], remark: "含，全角逗号：没问题", flag: True} 处理耗时=45ms`;
-
-  // ===================== XML 工具 =====================
-  let xmlInput = $state("");
-  let xmlRootName = $state("root");
-  let xmlActionLabel = $state("尚未执行转换");
-  let xmlOut = $state<ToolTextResult>({ ok: true, result: "", note: "", error: "" });
-
-  const XML_SAMPLE = `<order id="10086" channel="wechat"><user><name>张三</name><vip>true</vip></user><items><item sku="A1" qty="2"/><item sku="B2" qty="1"/></items><remark>备注 &amp; 说明</remark></order>`;
-
-  function runXml(kind: "format" | "minify" | "toJson" | "toXml" | "escape" | "unescape") {
-    xmlActionLabel = {
-      format: "格式化 XML",
-      minify: "压缩 XML（去除多余空白）",
-      toJson: "XML 转 JSON",
-      toXml: "JSON 转 XML",
-      escape: "XML 特殊字符转义",
-      unescape: "XML 特殊字符去转义",
-    }[kind];
-    if (kind === "format") xmlOut = formatXmlText(xmlInput, false);
-    else if (kind === "minify") xmlOut = formatXmlText(xmlInput, true);
-    else if (kind === "toJson") xmlOut = xmlToJsonText(xmlInput);
-    else if (kind === "toXml") xmlOut = jsonToXmlText(xmlInput, xmlRootName.trim() || "root");
-    else if (kind === "escape") xmlOut = { ok: true, result: escapeXml(xmlInput), note: "", error: "" };
-    else xmlOut = { ok: true, result: unescapeXml(xmlInput), note: "", error: "" };
-  }
-
-  function swapXmlInputOutput() {
-    if (!xmlOut.result) return;
-    xmlInput = xmlOut.result;
-    xmlOut = { ok: true, result: "", note: "", error: "" };
-    xmlActionLabel = "结果已送回输入框，可继续执行下一步转换";
-  }
-
-  // ===================== MyBatis 日志解析 =====================
-  let mybatisInput = $state("");
-  let prettySql = $state(true);
-
-  const mbResult = $derived(parseMyBatisLogs(mybatisInput));
-
-  const MYBATIS_SAMPLE = `2026-12-29 10:30:15.101 [http-nio-8080-exec-3] DEBUG c.pulse.demo.OrderMapper.selectOrders - ==>  Preparing: SELECT id, order_no, status FROM orders
-WHERE tenant_id = ? AND status = ? AND remark LIKE ?
-2026-12-29 10:30:15.102 [http-nio-8080-exec-3] DEBUG c.pulse.demo.OrderMapper.selectOrders - ==> Parameters: 88(Long), PAID(String), %新,春(O'Reilly)%(String)
-2026-12-29 10:30:15.105 [http-nio-8080-exec-3] DEBUG c.pulse.demo.OrderMapper.selectOrders - <==      Total: 2
-2026-12-29 10:30:16.200 [http-nio-8080-exec-4] DEBUG c.pulse.demo.AccountMapper.updateBalance - ==> Preparing: UPDATE account SET balance = balance - ? WHERE user_id = ? AND version = ?
-2026-12-29 10:30:16.201 [http-nio-8080-exec-4] DEBUG c.pulse.demo.AccountMapper.updateBalance - ==> Parameters: 19.9(BigDecimal), (null), 3(Integer)
-2026-12-29 10:30:16.203 [http-nio-8080-exec-4] DEBUG c.pulse.demo.AccountMapper.updateBalance - <==    Updates: 1`;
-
-  function displaySql(e: MyBatisSqlEntry): string {
-    const withSemi = e.executableSql.replace(/;\s*$/, "") + ";";
-    return prettySql ? formatSqlText(e.executableSql) + ";" : withSemi;
-  }
-
-  function copyAllSql() {
-    if (mbResult.entries.length === 0) return;
-    const all = mbResult.entries.map((e) => displaySql(e)).join("\n\n");
-    void copyText(all, `已复制全部 ${mbResult.entries.length} 条可执行 SQL`);
-  }
-
-  async function copyText(t: string, msg = "已复制到剪贴板") {
-    if (!t) return;
+  function selectTool(id: ToolId) {
+    activeId = id;
     try {
-      await navigator.clipboard.writeText(t);
-      app.toast(msg, "ok");
-    } catch {
-      app.toast("复制失败，请手动选择文本复制", "err");
-    }
+      localStorage.setItem(LS_ACTIVE, id);
+    } catch { /* ignore */ }
   }
 
-  async function pasteClipboardTo(target: "json" | "xml" | "mybatis") {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (!text) {
-        app.toast("剪贴板为空", "err");
-        return;
-      }
-      if (target === "json") jsonInput = text;
-      else if (target === "xml") xmlInput = text;
-      else mybatisInput = text;
-      app.toast("已从剪贴板粘贴到输入框", "ok");
-    } catch {
-      app.toast("读取剪贴板失败，可直接在输入框按 Ctrl+V", "err");
-    }
+  function roleBadgeClass(r: ToolRole): string {
+    if (r === "后端") return "role-backend";
+    if (r === "前端") return "role-frontend";
+    return "role-ops";
   }
 
-  function fmtCount(n: number): string {
-    return n > 10000 ? (n / 10000).toFixed(1) + "w" : String(n);
+  function toolIconBgClass(id: ToolId): string {
+    const t = TOOLS.find((x) => x.id === id);
+    return t ? "grp-" + t.group : "";
   }
 </script>
 
-<div class="tools-page">
-  <header class="tp-head">
-    <div class="tp-title">
-      <span class="tp-ico"><Icon name="wrench" size={16} /></span>
-      <h2>工具箱 Tools</h2>
-      <span class="tp-sub">本地离线处理 · 数据不出本机</span>
-    </div>
-    <nav class="tp-tabs" aria-label="工具分类">
-      <button type="button" class={["tp-tab", { active: tab === "json" }]} onclick={() => (tab = "json")}>
-        <Icon name="braces" size={13} /> JSON 处理
-      </button>
-      <button type="button" class={["tp-tab", { active: tab === "xml" }]} onclick={() => (tab = "xml")}>
-        <Icon name="code" size={13} /> XML 处理
-      </button>
-      <button type="button" class={["tp-tab", { active: tab === "mybatis" }]} onclick={() => (tab = "mybatis")}>
-        <Icon name="database" size={13} /> MyBatis 日志解析
-      </button>
-    </nav>
-  </header>
-
-  {#if tab === "json"}
-    <div class="tp-bar">
-      <div class="seg tp-seg" role="group" aria-label="JSON 处理模式">
-        <button type="button" class={{ active: jsonMode === "fix" }} onclick={() => (jsonMode = "fix")}>容错修复 + 格式化</button>
-        <button type="button" class={{ active: jsonMode === "minify" }} onclick={() => (jsonMode = "minify")}>压缩</button>
-        <button type="button" class={{ active: jsonMode === "escape" }} onclick={() => (jsonMode = "escape")}>字符串转义</button>
-        <button type="button" class={{ active: jsonMode === "unescape" }} onclick={() => (jsonMode = "unescape")}>字符串去转义</button>
-      </div>
-      {#if jsonMode === "fix" && jsonResult.candidates.length > 1}
-        <Select
-          value={String(jsonResult.candidateIndex)}
-          options={candidateOptions}
-          onchange={(v) => (jsonCandidateIndex = Number(v))}
-          width="270px"
-          size="sm"
-          searchable={false}
-          ariaLabel="选择提取出的 JSON 片段"
+<div class="tk-shell">
+  <!-- 左侧工具导航 -->
+  <aside class="tk-sidebar" aria-label="工具箱导航">
+    <div class="tk-side-head">
+      <div class="tk-search">
+        <Icon name="search" size={13} />
+        <input
+          class="tk-search-in"
+          bind:value={query}
+          placeholder={"搜索 " + TOOLS.length + " 个工具…"}
+          aria-label="搜索工具"
+          spellcheck="false"
+          onkeydown={(e) => { if (e.key === "Escape") query = ""; }}
         />
-      {/if}
-      <span class="tp-grow"></span>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => pasteClipboardTo("json")}>
-        <Icon name="clipboardCheck" size={12} /> 粘贴剪贴板
-      </button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => (jsonInput = JSON_SAMPLE)}>载入混杂示例</button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => (jsonInput = "")}>清空</button>
-    </div>
-
-    <div class="tp-split">
-      <section class="tp-pane">
-        <div class="pane-bar">
-          <span class="pane-title">输入（支持混杂中文日志 / URL / 缺字符 / 非标准 JSON）</span>
-          <span class="pane-meta mono">{fmtCount(jsonInput.length)} 字符</span>
-        </div>
-        <textarea
-          class="tool-area mono"
-          bind:value={jsonInput}
-          placeholder={'粘贴任意 JSON 或混杂日志到这里，例如：\n接口 /api/buzz/getxxx 返回结果：{code:200, data:{list:[{id:1,name:"测试,甲"}]} 耗时:32ms'}
-          spellcheck="false"
-        ></textarea>
-      </section>
-
-      <section class="tp-pane">
-        <div class="pane-bar">
-          <span class="pane-title">{jsonMode === "fix" ? "修复后格式化结果" : "处理结果"}</span>
-          <div class="pane-acts">
-            {#if jsonMode === "fix"}
-              <button type="button" class="btn btn-ghost btn-sm" onclick={() => void copyText(jsonResult.minified, "已复制压缩 JSON")} disabled={!jsonOutput}>复制压缩版</button>
-            {/if}
-            <button type="button" class="btn btn-subtle btn-sm" onclick={() => void copyText(jsonOutput)} disabled={!jsonOutput}>
-              <Icon name="copy" size={12} /> 复制结果
-            </button>
-          </div>
-        </div>
-        {#if jsonMode === "fix" && jsonInput.trim() && (jsonResult.notes.length > 0 || jsonResult.error)}
-          <div class="notes-strip">
-            {#if jsonResult.error}
-              <span class="note-err"><Icon name="warning" size={12} /> {jsonResult.error}</span>
-            {:else}
-              <span class="note-tag"><Icon name="checkCircle" size={11} /> 已自动修复并格式化</span>
-              {#each jsonResult.notes as n (n)}<span class="note-pill">{n}</span>{/each}
-            {/if}
-          </div>
+        {#if query}
+          <button type="button" class="tk-search-clear" onclick={() => (query = "")} aria-label="清空搜索"><Icon name="close" size={11} /></button>
         {/if}
-        <textarea class="tool-area mono out-area" readonly value={jsonOutput} placeholder="结果将实时显示在这里…" spellcheck="false"></textarea>
-      </section>
-    </div>
-  {:else if tab === "xml"}
-    <div class="tp-bar wrap-bar">
-      <div class="btn-group">
-        <button type="button" class="btn btn-primary btn-sm" onclick={() => runXml("format")}>格式化</button>
-        <button type="button" class="btn btn-subtle btn-sm" onclick={() => runXml("minify")}>压缩</button>
-        <button type="button" class="btn btn-subtle btn-sm" onclick={() => runXml("toJson")}>XML → JSON</button>
-        <button type="button" class="btn btn-subtle btn-sm" onclick={() => runXml("toXml")}>JSON → XML</button>
       </div>
-      <div class="xml-root-box">
-        <span>根标签</span>
-        <input class="input input-sm mono root-input" bind:value={xmlRootName} aria-label="JSON 转 XML 根标签名" />
+
+      <div class="tk-roles" role="group" aria-label="按适用角色筛选">
+        {#each (["全部", "后端", "前端", "运维"] as const) as r (r)}
+          <button type="button" class={["tk-role-btn", { active: roleFilter === r }]} onclick={() => (roleFilter = r)}>{r}</button>
+        {/each}
       </div>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => runXml("escape")}>转义</button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => runXml("unescape")}>去转义</button>
-      <span class="tp-grow"></span>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => pasteClipboardTo("xml")}>粘贴剪贴板</button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => (xmlInput = XML_SAMPLE)}>示例</button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => (xmlInput = "")}>清空</button>
     </div>
 
-    <div class="tp-split">
-      <section class="tp-pane">
-        <div class="pane-bar">
-          <span class="pane-title">输入（XML 或 JSON）</span>
-          <span class="pane-meta mono">{fmtCount(xmlInput.length)} 字符</span>
-        </div>
-        <textarea class="tool-area mono" bind:value={xmlInput} placeholder="粘贴 XML 或 JSON，点击上方按钮执行格式化 / 压缩 / 互转…" spellcheck="false"></textarea>
-      </section>
-
-      <section class="tp-pane">
-        <div class="pane-bar">
-          <span class="pane-title">输出 <span class="pane-act-lbl">· {xmlActionLabel}</span></span>
-          <div class="pane-acts">
-            <button type="button" class="btn btn-ghost btn-sm" onclick={swapXmlInputOutput} disabled={!xmlOut.result} title="将右侧结果放入左侧输入框继续处理">送回输入</button>
-            <button type="button" class="btn btn-subtle btn-sm" onclick={() => void copyText(xmlOut.result)} disabled={!xmlOut.result}>
-              <Icon name="copy" size={12} /> 复制结果
-            </button>
-          </div>
-        </div>
-        {#if xmlOut.note || xmlOut.error}
-          <div class="notes-strip">
-            {#if xmlOut.error}
-              <span class="note-err"><Icon name="warning" size={12} /> {xmlOut.error}</span>
-            {:else}
-              <span class="note-tag"><Icon name="checkCircle" size={11} /> 转换成功</span>
-              <span class="note-pill">{xmlOut.note}</span>
-            {/if}
-          </div>
-        {/if}
-        <textarea class="tool-area mono out-area" readonly value={xmlOut.result} placeholder="转换结果将显示在这里…" spellcheck="false"></textarea>
-      </section>
-    </div>
-  {:else}
-    <div class="tp-bar">
-      <span class="mb-tip">自动识别 <code>==&gt; Preparing</code> / <code>==&gt; Parameters</code> / <code>&lt;== Total·Updates</code>，把 <code>?</code> 回填为可执行 SQL</span>
-      <span class="tp-grow"></span>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => pasteClipboardTo("mybatis")}>粘贴剪贴板</button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => (mybatisInput = MYBATIS_SAMPLE)}>载入示例</button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => (mybatisInput = "")}>清空</button>
-    </div>
-
-    <div class="tp-split">
-      <section class="tp-pane">
-        <div class="pane-bar">
-          <span class="pane-title">MyBatis 控制台日志</span>
-          <span class="pane-meta mono">{fmtCount(mybatisInput.length)} 字符</span>
-        </div>
-        <textarea
-          class="tool-area mono"
-          bind:value={mybatisInput}
-          placeholder={"粘贴 MyBatis 日志，例如：\n==>  Preparing: SELECT * FROM user WHERE id = ? AND status = ?\n==> Parameters: 1001(Long), ACTIVE(String)\n<==      Total: 1"}
-          spellcheck="false"
-        ></textarea>
-      </section>
-
-      <section class="tp-pane mb-pane">
-        <div class="pane-bar">
-          <span class="pane-title">解析结果（{mbResult.sqlCount} 条 SQL · 带参数 {mbResult.withParamsCount} 条 · 有返回统计 {mbResult.withResultCount} 条）</span>
-          <div class="pane-acts">
-            <button type="button" class={["btn btn-ghost btn-sm", { active: prettySql }]} onclick={() => (prettySql = !prettySql)}>
-              {prettySql ? "切换单行 SQL" : "切换多行美化"}
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" onclick={copyAllSql} disabled={mbResult.sqlCount === 0}>
-              <Icon name="copy" size={12} /> 复制全部可执行 SQL
-            </button>
-          </div>
-        </div>
-        <div class="mb-results">
-          {#if mbResult.entries.length === 0}
-            <div class="mb-empty">
-              <Icon name="database" size={26} />
-              <p>粘贴 MyBatis 日志后自动解析</p>
-              <span>支持多行 SQL、SpringBoot logback 时间戳/线程前缀、参数内含逗号或括号、空参数与 null、多条 SQL 连续块</span>
-            </div>
-          {:else}
-            {#each mbResult.entries as e, i (e.id)}
-              <div class="sql-card">
-                <div class="sql-card-head">
-                  <span class="sql-idx mono">#{i + 1}</span>
-                  <span class="sql-stmt mono" title={e.statement}>{e.statement || "（未识别 Mapper 语句名）"}</span>
-                  {#if e.result}<span class="sql-res">{e.result.replace("<==", "").trim()}</span>{/if}
-                  <button type="button" class="btn btn-subtle btn-sm" onclick={() => void copyText(displaySql(e), "已复制第 " + (i + 1) + " 条 SQL")}>
-                    <Icon name="copy" size={11} /> 复制 SQL
-                  </button>
-                </div>
-                <pre class="sql-pre mono">{displaySql(e)}</pre>
-                {#if e.params.length > 0}
-                  <div class="param-list">
-                    {#each e.params as p, pi (pi)}
-                      <span class="param-chip mono" title={"原始：" + p.raw}>
-                        ${pi + 1} = {p.value === "" ? "''" : p.value.length > 28 ? p.value.slice(0, 28) + "…" : p.value}
-                        <em>{p.type}</em>
-                      </span>
-                    {/each}
-                  </div>
-                {:else}
-                  <div class="param-none">无参数（SQL 中无可绑定占位参数）</div>
-                {/if}
-              </div>
-            {/each}
+    <div class="tk-nav-scroll">
+      {#if query.trim() || roleFilter !== "全部"}
+        <div class="tk-filter-summary">
+          <span>筛选出 {filtered.length} 个工具</span>
+          {#if query || roleFilter !== "全部"}
+            <button type="button" onclick={() => { query = ""; roleFilter = "全部"; }}>重置</button>
           {/if}
         </div>
-      </section>
+      {/if}
+
+      {#each groupedFiltered as grp (grp.group.id)}
+                  <div class="tk-group">
+            <div class="tk-group-title">
+              <span>{grp.group.name}</span>
+              <span class="tk-g-count mono">{grp.items.length}</span>
+            </div>
+            {#each grp.items as t (t.id)}
+              <button
+                type="button"
+                class={["tk-item", { active: activeId === t.id }]}
+                data-tool-id={t.id}
+                onclick={() => selectTool(t.id)}
+                title={t.desc}
+              >
+                <span class={["tk-ic", toolIconBgClass(t.id)]}><Icon name={t.icon} size={13} /></span>
+                <span class="tk-name">{t.name}</span>
+              </button>
+            {/each}
+          </div>
+      {/each}
+
+      {#if filtered.length === 0}
+        <div class="tk-empty-search">
+          <p>没有找到匹配的工具</p>
+          <span>试试搜索 base64、jwt、时间、diff、ip 或清除角色筛选</span>
+        </div>
+      {/if}
     </div>
-  {/if}
+
+    <div class="tk-side-foot">
+      <span><span class="tk-online-dot"></span>{TOOLS.length} 个纯本地工具</span>
+      <span class="mono">v2</span>
+    </div>
+  </aside>
+
+  <!-- 右侧工具主区 -->
+  <div class="tk-main">
+    <header class="tk-head">
+      <div class="tk-head-left">
+        <span class={["tk-head-icon", toolIconBgClass(activeMeta.id)]}><Icon name={activeMeta.icon} size={16} /></span>
+        <div class="tk-head-title-box">
+          <div class="tk-head-name-row">
+            <h3 class="tk-head-name">{activeMeta.name}</h3>
+            <div class="tk-role-badges">
+              {#each activeMeta.roles as r (r)}<span class={["tk-role-badge", roleBadgeClass(r)]}>{r}</span>{/each}
+            </div>
+          </div>
+          <p class="tk-head-desc" title={activeMeta.desc}>{activeMeta.desc}</p>
+        </div>
+      </div>
+      <div class="tk-local-badge" title="所有计算都在本机浏览器引擎内完成，不会向任何服务器发送你粘贴的数据">
+        <Icon name="shield" size={12} /> <span>纯本地计算 · 敏感数据不外传</span>
+      </div>
+    </header>
+
+    <div class="tk-body">
+      {#if activeId === "base64" || activeId === "url" || activeId === "hex" || activeId === "unicode" || activeId === "html-entity" || activeId === "gzip"}
+        <EncodeToolPanel toolId={activeId} />
+      {:else if activeId === "hash" || activeId === "aes"}
+        <CryptoToolPanel toolId={activeId} />
+      {:else if activeId === "jwt"}
+        <JwtTool />
+      {:else if activeId === "timestamp"}
+        <TimeTool />
+      {:else if activeId === "cron"}
+        <CronTool />
+      {:else if activeId === "diff"}
+        <DiffTool />
+      {:else if activeId === "regex"}
+        <RegexTool />
+      {:else if activeId === "query-header" || activeId === "props-yaml"}
+        <ConfigTool toolId={activeId} />
+      {:else if activeId === "subnet"}
+        <SubnetTool />
+      {:else if activeId === "uuid-pwd"}
+        <UuidPwdTool />
+      {:else if activeId === "json"}
+        <JsonTool />
+      {:else if activeId === "xml"}
+        <XmlTool />
+      {:else if activeId === "mybatis"}
+        <MybatisTool />
+      {/if}
+    </div>
+  </div>
 </div>
 
 <style>
-  .tools-page {
+  .tk-shell {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    background: var(--panel);
+  }
+
+  /* ===== 左侧导航 ===== */
+  .tk-sidebar {
+    width: 220px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);
+    background: var(--panel);
+    min-height: 0;
+  }
+  .tk-side-head {
+    flex-shrink: 0;
+    padding: 8px 10px 7px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .tk-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--inset);
+    color: var(--text-faint);
+  }
+  .tk-search:focus-within { border-color: var(--accent); box-shadow: var(--ring); }
+  .tk-search-in {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-strong);
+    font-size: 12px;
+    outline: none;
+  }
+  .tk-search-in::placeholder { color: var(--text-faint); }
+  .tk-search-clear {
+    border: 0; background: transparent; color: var(--text-faint);
+    cursor: pointer; display: inline-flex; padding: 2px;
+  }
+
+  .tk-roles {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 3px;
+    margin-top: 8px;
+    padding: 2px;
+    border-radius: var(--r-md);
+    background: var(--surface-1);
+  }
+  .tk-role-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 11.5px;
+    height: 24px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+  }
+  .tk-role-btn:hover { color: var(--text-strong); }
+  .tk-role-btn.active { background: var(--panel); color: var(--accent-ink); font-weight: var(--weight-medium); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
+
+  .tk-nav-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 6px 12px;
+  }
+  .tk-filter-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px 6px;
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .tk-filter-summary button { border: 0; background: transparent; color: var(--accent-ink); font-size: 11px; cursor: pointer; }
+
+  .tk-group { margin-bottom: 3px; }
+  .tk-group-title {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px 2px;
+    font-size: 11px;
+    font-weight: var(--weight-medium);
+    color: var(--text-faint);
+    letter-spacing: 0.3px;
+  }
+  .tk-g-count { margin-left: auto; font-size: 10px; opacity: 0.8; }
+
+  .tk-item {
+    position: relative;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3.5px 10px;
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+    margin-bottom: 1px;
+  }
+  .tk-item:hover { background: var(--surface-1); color: var(--text-strong); }
+  .tk-item.active {
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-weight: var(--weight-semibold);
+  }
+  .tk-item.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 7px;
+    bottom: 7px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .tk-ic, .tk-head-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .tk-ic { width: 20px; height: 20px; color: var(--text-faint); }
+  .tk-item.active .tk-ic { color: var(--accent-ink); }
+
+  .grp-encode { color: #38bdf8; }
+  .grp-crypto { color: #c084fc; }
+  .grp-time { color: #fbbf24; }
+  .grp-text { color: #34d399; }
+  .grp-ops { color: #fb7185; }
+
+  .tk-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .tk-empty-search { padding: 24px 14px; text-align: center; color: var(--text-faint); }
+  .tk-empty-search p { margin: 0 0 6px; font-size: var(--text-sm); color: var(--text-dim); }
+  .tk-empty-search span { font-size: 11px; line-height: 1.6; }
+
+  .tk-side-foot {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--text-faint);
+    background: var(--panel);
+  }
+  .tk-side-foot > span:first-child { display: inline-flex; align-items: center; gap: 6px; }
+  .tk-online-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); display: inline-block; }
+
+  /* ===== 右侧主区 ===== */
+  .tk-main {
     flex: 1;
     min-width: 0;
     min-height: 0;
     display: flex;
     flex-direction: column;
-    background: var(--panel);
   }
-  .tp-head {
+  .tk-head {
     flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 16px;
-    height: 48px;
-    padding: 0 16px;
-    border-bottom: 1px solid var(--border);
-  }
-  .tp-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .tp-ico {
-    display: inline-flex;
-    color: var(--accent-ink);
-  }
-  .tp-title h2 {
-    margin: 0;
-    font-size: var(--text-lg);
-    font-weight: var(--weight-semibold);
-    color: var(--text-strong);
-  }
-  .tp-sub {
-    font-size: var(--text-xs);
-    color: var(--text-faint);
-    margin-left: 6px;
-  }
-  .tp-tabs {
-    display: flex;
-    align-items: center;
-    align-self: stretch;
-    gap: 2px;
-  }
-  .tp-tab {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 0 14px;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--text-sm);
-    cursor: pointer;
-  }
-  .tp-tab:hover {
-    color: var(--text);
-  }
-  .tp-tab.active {
-    color: var(--accent-ink);
-    font-weight: var(--weight-medium);
-  }
-  .tp-tab::after {
-    content: "";
-    position: absolute;
-    left: 10px;
-    right: 10px;
-    bottom: 0;
-    height: 2px;
-    background: var(--accent);
-    opacity: 0;
-  }
-  .tp-tab.active::after {
-    opacity: 1;
-  }
-  .tp-bar {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 8px 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel-inset);
-  }
-  .wrap-bar {
-    flex-wrap: wrap;
-  }
-  .tp-seg button {
-    white-space: nowrap;
-  }
-  .tp-grow {
-    flex: 1;
-  }
-  .btn-group {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .xml-root-box {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--text-xs);
-    color: var(--text-dim);
-    margin-left: 6px;
-  }
-  .root-input {
-    width: 84px;
-  }
-  .tp-split {
-    flex: 1;
-    min-height: 0;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-  .tp-pane {
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    border-right: 1px solid var(--border);
-  }
-  .tp-pane:last-child {
-    border-right: 0;
-  }
-  .pane-bar {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    min-height: 38px;
-    padding: 0 12px;
+    min-height: 54px;
+    padding: 7px 16px;
     border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
-  .pane-title {
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .pane-act-lbl {
-    color: var(--accent-ink);
-    font-weight: 400;
-  }
-  .pane-meta {
-    font-size: 11px;
-    color: var(--text-faint);
-    flex-shrink: 0;
-  }
-  .pane-acts {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-  .tool-area {
-    flex: 1;
-    min-height: 0;
-    width: 100%;
-    resize: none;
-    border: 0;
-    padding: 12px 14px;
-    background: var(--inset);
-    color: var(--text-code);
-    font-size: 12.5px;
-    line-height: 1.6;
-    outline: none;
-    tab-size: 2;
-  }
-  .tool-area::placeholder {
-    color: var(--text-faint);
-  }
-  .out-area {
-    background: var(--panel-inset);
-  }
-  .notes-strip {
-    flex-shrink: 0;
-    max-height: 86px;
-    overflow-y: auto;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
-    padding: 7px 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel);
-  }
-  .note-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    font-weight: var(--weight-medium);
-    color: var(--ok);
-  }
-  .note-pill {
-    display: inline-block;
-    font-size: 11px;
-    padding: 2px 6px;
-    border-radius: 3px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-  }
-  .note-err {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--text-xs);
-    color: var(--danger);
-  }
-  .mb-tip {
-    font-size: var(--text-xs);
-    color: var(--text-dim);
-  }
-  .mb-tip code {
-    font-family: var(--mono);
-    color: var(--accent-ink);
-  }
-  .mb-results {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 10px 12px;
-    background: var(--inset);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .mb-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    height: 100%;
-    min-height: 240px;
-    color: var(--text-faint);
-    text-align: center;
-  }
-  .mb-empty p {
-    margin: 4px 0 0;
-    font-size: var(--text-base);
-    color: var(--text-dim);
-  }
-  .mb-empty span {
-    max-width: 420px;
-    font-size: var(--text-xs);
-    line-height: 1.6;
-  }
-  .sql-card {
-    border: 1px solid var(--border);
+  .tk-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+  .tk-head-icon {
+    width: 34px;
+    height: 34px;
     border-radius: var(--r-md);
-    background: var(--panel);
-    overflow: hidden;
+    background: var(--accent-soft);
+    flex-shrink: 0;
   }
-  .sql-card-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel-inset);
-  }
-  .sql-idx {
+  .tk-head-title-box { min-width: 0; flex: 1; }
+  .tk-head-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .tk-head-name { margin: 0; font-size: var(--text-md); font-weight: var(--weight-bold); color: var(--text-strong); }
+  .tk-role-badges { display: flex; gap: 4px; }
+  .tk-role-badge { font-size: 10px; padding: 1px 6px; border-radius: var(--r-xs); font-weight: var(--weight-regular); }
+  .role-backend { background: rgba(56, 189, 248, 0.12); color: #38bdf8; }
+  .role-frontend { background: rgba(52, 211, 153, 0.12); color: #10b981; }
+  .role-ops { background: rgba(251, 191, 36, 0.12); color: #d97706; }
+  :global(html[data-theme="light"]) .role-backend { color: #0284c7; }
+  :global(html[data-theme="light"]) .role-frontend { color: #059669; }
+  :global(html[data-theme="light"]) .role-ops { color: #b45309; }
+
+  .tk-head-desc {
+    margin: 2px 0 0;
     font-size: 11.5px;
-    font-weight: 600;
-    color: var(--accent-ink);
-  }
-  .sql-stmt {
-    flex: 1;
-    min-width: 0;
+    color: var(--text-faint);
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 11.5px;
-    color: var(--text-dim);
   }
-  .sql-res {
+
+  .tk-local-badge {
     flex-shrink: 0;
-    font-size: 11px;
-    padding: 1px 6px;
-    border-radius: 3px;
-    background: rgba(52, 211, 153, 0.1);
-    color: var(--ok);
-  }
-  .sql-pre {
-    margin: 0;
-    padding: 10px 12px;
-    font-size: 12px;
-    line-height: 1.6;
-    color: var(--text-code);
-    white-space: pre-wrap;
-    word-break: break-word;
-    user-select: text;
-  }
-  .param-list {
-    display: flex;
-    flex-wrap: wrap;
+    display: inline-flex;
+    align-items: center;
     gap: 5px;
-    padding: 7px 10px;
-    border-top: 1px solid var(--border);
-  }
-  .param-chip {
+    padding: 4px 9px;
+    border-radius: var(--r-full);
+    background: rgba(46, 196, 141, 0.1);
+    color: var(--ok);
     font-size: 11px;
-    padding: 2px 7px;
-    border-radius: 3px;
-    background: var(--surface-1);
-    border: 1px solid var(--border);
-    color: var(--text);
+    white-space: nowrap;
   }
-  .param-chip em {
-    font-style: normal;
-    color: var(--text-faint);
-    margin-left: 4px;
-    font-size: 10.5px;
-  }
-  .param-none {
-    padding: 5px 10px;
-    font-size: 11px;
-    color: var(--text-faint);
-    border-top: 1px solid var(--border);
+
+  .tk-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    overflow: hidden;
   }
 </style>

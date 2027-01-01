@@ -111,6 +111,20 @@
 
 ---
 
+## 开发者工具箱（20 个纯本地工具）
+
+针对**后端、前端、运维**三类角色的日常高频场景内置了 20 个工具，所有计算全部在本机引擎内完成（哈希、HMAC、AES 均为内置纯算法实现，无需 Node.js 或联网），粘贴 Token、密码、报文不外传。左侧导航支持关键词搜索（中文 / 英文 / 缩写）、按「后端 / 前端 / 运维」角色一键筛选，并自动记忆上次打开的工具与各工具未完成的草稿输入。
+
+[![开发者工具箱 — JWT 解析与验签](./docs/screenshots/08-toolkit-jwt.png)](./docs/screenshots/08-toolkit-jwt.png)
+
+| 分类 | 包含工具 | 典型使用场景 |
+| --- | --- | --- |
+| **编码与解码**（6） | Base64（图片预览）、URL 循环解码、Hex、Unicode 转义、HTML 实体、Gzip 压缩解压 | 解析接口图片返回、日志里多层编码的回调 URL 一键还原、解压 HTTP 压缩报文、解码 `\uXXXX` 中文日志 |
+| **加密与身份认证**（4） | 哈希与 HMAC（MD5/SHA1/256/384/512）、JWT 解析与验签、AES 加解密（ECB/CBC/GCM + PKCS7）、UUID 与随机密码 | 粘贴 JWT 自动判断 exp 过期时间、填密钥实时验签是否被篡改、联调 SpringBoot AES 报文、批量生成 ID 与高强度密码 |
+| **时间与任务调度**（2） | 时间戳与日期转换、Cron 表达式解析 | 排查日志时间范围（支持 ±N 分钟/小时/天偏移、北京时间与 UTC 对照）、定时任务中文释义与未来 5 次触发时间预览 |
+| **文本与数据转换**（5） | 文本 / JSON Diff、正则测试、Query 与 Header 互转、Properties ↔ YAML、JSON 容错处理 | 对比两份配置改动、从混杂日志提取数据（正则高亮 + 捕获分组 + 替换预览）、原始请求头转 cURL / Markdown 文档表格、SpringBoot 配置文件互转 |
+| **网络与后端运维**（3） | IPv4 子网计算、MyBatis SQL 还原、XML 处理 | CIDR 掩码/反掩码与可用主机范围计算、检测 IP 是否属于某网段（ACL 配置核对）、把 MyBatis `Preparing/Parameters` 日志还原成可直接执行的 SQL |
+
 ## 更多内置能力
 
 - **接口调试**：无限层级目录树与拖拽排序、`Ctrl+K` 全局搜索、Auth（Bearer / Basic / API Key / Digest / OAuth 2.0 / HMAC）、全部 Body 格式（form-data 文件 / urlencoded / raw / binary / GraphQL）、Header 智能补全、Cookie 管理、响应 Schema 校验、历史重发、代码生成（cURL / fetch / axios / Python）。
@@ -119,7 +133,7 @@
   ```bash
   pulse.exe run --scenario <场景ID> [--env <环境ID>] [--dataset <数据集ID>] [--junit out.xml]
   ```
-- **离线 Mock 与工具箱**：本地 Mock 服务（仅监听 `127.0.0.1`，支持路径/参数/Header 匹配、延迟与模板变量）；JSON 容错修复（从日志/混杂文本提取并修复非严格 JSON）、XML 格式化与 XML↔JSON 互转、MyBatis 日志还原为可直接执行 SQL。
+- **离线 Mock 服务**：仅监听 `127.0.0.1` 的内置 HTTP Mock（支持路径/查询/Header 匹配、延迟与模板变量），外网接口不可用时也能离线联调。
 - **导入导出**：cURL、Postman v2.1、OpenAPI 2.0/3.0、Apifox、YApi 导入，导出 OpenAPI 3、Postman、Markdown、HTML 与 `.pulse` 项目包。
 - **外观与个性化**：亮 / 暗 / 跟随系统主题、5 种主题色、3 档字号、请求/响应上下或左右分屏（也可单面板切换请求/响应）。
 
@@ -161,6 +175,7 @@ pnpm install                          # 安装前端依赖
 pnpm tauri dev                        # 开发模式（Vite + Tauri 热更新）
 pnpm check                            # Svelte / TypeScript 类型检查
 cargo test --manifest-path src-tauri/Cargo.toml --lib   # Rust 单元测试
+node --experimental-strip-types --test scripts/toolkit.test.mjs   # 工具箱纯函数单测（密码学与 Node 标准库对拍）
 pnpm tauri build                      # 发布构建并生成 NSIS 安装包
 ```
 
