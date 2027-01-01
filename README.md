@@ -16,8 +16,8 @@
 
 <p align="center">
   <a href="https://github.com/hfyang2001/pulse/releases/latest"><strong>前往 Releases 下载</strong></a> ·
-  <a href="https://github.com/hfyang2001/pulse/releases/latest/download/Pulse_0.1.0_x64-setup.exe">直接下载安装包 (.exe)</a> ·
-  <a href="https://github.com/hfyang2001/pulse/releases/latest/download/Pulse_0.1.0_x64-portable.zip">直接下载免安装版 (.zip)</a>
+  <a href="https://github.com/hfyang2001/pulse/releases/latest/download/Pulse_0.1.1_x64-setup.exe">直接下载安装包 (.exe)</a> ·
+  <a href="https://github.com/hfyang2001/pulse/releases/latest/download/Pulse_0.1.1_x64-portable.zip">直接下载免安装版 (.zip)</a>
 </p>
 
 基于 **Tauri v2 + Rust + Svelte 5** 的纯本地桌面 API 客户端：没有云端账号体系，数据全部保存在本机 SQLite，无遥测上报。适合需要**内网离线调试接口**、**微服务多环境/多端口切换**、**接口用例沉淀**与**提测自测报告交付评审**的研发团队。
@@ -32,12 +32,12 @@
 
 ## 下载与安装
 
-请到 **[Releases 最新版页面](https://github.com/hfyang2001/pulse/releases/latest)** 获取 Windows x64 版本（当前 `v0.1.0`）：
+请到 **[Releases 最新版页面](https://github.com/hfyang2001/pulse/releases/latest)** 获取 Windows x64 版本（当前 `v0.1.1`（新增 20 个纯本地开发者工具箱））：
 
 | 文件 | 适用场景 | 说明 |
 | --- | --- | --- |
-| **`Pulse_0.1.0_x64-setup.exe`**（约 4.2 MB） | 日常使用（推荐） | NSIS 安装包，默认安装到当前用户目录，**不需要管理员权限** |
-| **`Pulse_0.1.0_x64-portable.zip`**（约 5.4 MB） | 绿色免安装 / 拷到内网机 | 解压后双击 `pulse.exe` 即可运行 |
+| **`Pulse_0.1.1_x64-setup.exe`**（约 4.2 MB） | 日常使用（推荐） | NSIS 安装包，默认安装到当前用户目录，**不需要管理员权限** |
+| **`Pulse_0.1.1_x64-portable.zip`**（约 5.4 MB） | 绿色免安装 / 拷到内网机 | 解压后双击 `pulse.exe` 即可运行 |
 | **`SHA256SUMS.txt`** | 完整性校验 | 可用 `certutil -hashfile 文件名 SHA256` 核对哈希 |
 
 ## 内网使用说明（不需要额外装环境）

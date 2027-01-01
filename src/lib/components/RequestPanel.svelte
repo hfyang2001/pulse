@@ -60,7 +60,7 @@
     { key: "Accept", value: "application/json" },
     { key: "Accept", value: "*/*" },
     { key: "Authorization", value: "Bearer {{token}}" },
-    { key: "User-Agent", value: "Pulse/0.1.0" },
+    { key: "User-Agent", value: "Pulse/0.1.1" },
     { key: "X-Request-Id", value: "{{$uuid}}" },
     { key: "Cache-Control", value: "no-cache" },
     { key: "Accept-Language", value: "zh-CN,zh;q=0.9" },

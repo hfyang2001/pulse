@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { getVersion } from "@tauri-apps/api/app";
+  let appVersion = $state("0.1.1");
   import { fade, fly } from "svelte/transition";
   import { app } from "./lib/store.svelte";
   import TopBar from "./lib/components/TopBar.svelte";
@@ -41,6 +43,7 @@
   let dragKind = $state<"rows" | "cols" | "right" | null>(null);
 
   onMount(() => {
+    void getVersion().then((v) => { appVersion = v; }).catch(() => {});
     app.init();
     const beforeUnload = () => app.persistTabs();
     window.addEventListener("beforeunload", beforeUnload);
@@ -275,7 +278,7 @@
       <span class="sb-item mono-hint">Ctrl+Enter 发送</span>
       <span class="sb-item mono-hint">Ctrl+K 搜索</span>
       <span class="sb-item mono-hint">Ctrl+Tab 切换标签</span>
-      <span class="sb-item brand-foot">Pulse v0.1.0</span>
+      <span class="sb-item brand-foot">Pulse v{appVersion}</span>
     </footer>
   {/if}
 
