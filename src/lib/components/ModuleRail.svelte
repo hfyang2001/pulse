@@ -5,6 +5,7 @@
   const ITEMS: Array<{ id: ModuleId; label: string; icon: string; hint: string }> = [
     { id: "overview", label: "概览", icon: "grid", hint: "项目概览与快捷入口" },
     { id: "api", label: "接口", icon: "folder", hint: "接口管理与调试" },
+    { id: "realtime", label: "实时", icon: "zap", hint: "SSE / WebSocket 实时调试" },
     { id: "test", label: "测试", icon: "flask", hint: "用例 / 测试计划 / 报告" },
     { id: "selftest", label: "自测报告", icon: "clipboardCheck", hint: "提测自测报告：分类 / 优先级 / 步骤预期与实际结果 / 截图与 HTML 导出" },
     { id: "mock", label: "Mock", icon: "server", hint: "本地 Mock 服务" },

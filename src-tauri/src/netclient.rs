@@ -109,7 +109,14 @@ fn parse_bool_setting(raw: &str) -> Option<bool> {
 fn normalize_settings(mut s: ExtSettings) -> ExtSettings {
     s.proxy_mode = normalize_proxy_mode(&s.proxy_mode);
     s.proxy_url = s.proxy_url.trim().to_string();
-    s.proxy_bypass = s.proxy_bypass.trim().to_string();
+    // 绕过主机兼容中文逗号 / 换行 / 分号分隔，统一规范成英文逗号分隔
+    let bypass_parts: Vec<String> = s
+        .proxy_bypass
+        .split(|c| c == ',' || c == '，' || c == '\n' || c == '\r' || c == ';')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    s.proxy_bypass = bypass_parts.join(",");
     s.connect_timeout_ms = s.connect_timeout_ms.clamp(0, MAX_CONNECT_TIMEOUT_MS);
     s.ca_cert_path = s.ca_cert_path.trim().to_string();
     s.client_cert_path = s.client_cert_path.trim().to_string();
@@ -208,7 +215,7 @@ pub fn create_client(settings: &ExtSettings, follow_redirects: bool, ssl_verify:
         builder = builder.danger_accept_invalid_certs(true);
     }
 
-    // 代理（reqwest 未启用 socks feature，仅支持 http/https 代理 URL）
+    // 代理：支持 http://、https://、socks5://、socks5h://；URL 内可带 user:pass@ 代理认证
     match normalize_proxy_mode(&settings.proxy_mode).as_str() {
         "none" => {
             builder = builder.no_proxy();
@@ -217,6 +224,17 @@ pub fn create_client(settings: &ExtSettings, follow_redirects: bool, ssl_verify:
             let url = settings.proxy_url.trim();
             if url.is_empty() {
                 return Err(PulseError::BadInput("自定义代理地址不能为空".into()));
+            }
+            let lower = url.to_ascii_lowercase();
+            if !(lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://")
+                || lower.starts_with("socks4://"))
+            {
+                return Err(PulseError::BadInput(
+                    "代理地址需以 http://、https://、socks5:// 或 socks5h:// 开头（如 socks5://127.0.0.1:1080 或 http://user:pass@127.0.0.1:7890）".into(),
+                ));
             }
             let mut proxy = reqwest::Proxy::all(url)
                 .map_err(|e| PulseError::BadInput(format!("代理地址无效：{e}")))?;
@@ -484,7 +502,7 @@ mod tests {
 
         let bad_url = ExtSettings { proxy_mode: "custom".into(), proxy_url: "not a url".into(), ..Default::default() };
         let err = create_client(&bad_url, true, true).unwrap_err();
-        assert!(matches!(err, PulseError::BadInput(ref m) if m.starts_with("代理地址无效：")), "got {err:?}");
+        assert!(matches!(err, PulseError::BadInput(ref m) if m.starts_with("代理地址需以")), "got {err:?}");
 
         let missing_ca = ExtSettings { ca_cert_path: "Z:/definitely/missing/ca.pem".into(), ..Default::default() };
         let err = create_client(&missing_ca, true, true).unwrap_err();
@@ -596,5 +614,100 @@ mod tests {
         let json = serde_json::to_value(&no_backup).unwrap();
         assert_eq!(json, json!({"dbPath": no_backup.db_path, "dbSize": 3, "blobCount": 2, "blobSize": 7, "backupExists": false, "dataDir": no_backup.data_dir}));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_url_is_validated_and_bypass_list_is_normalized() {
+        // 自定义代理必须带受支持的协议前缀
+        let err = create_client(&ExtSettings { proxy_mode: "custom".into(), proxy_url: String::new(), ..Default::default() }, true, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("不能为空"), "{err}");
+        let err = create_client(&ExtSettings { proxy_mode: "custom".into(), proxy_url: "127.0.0.1:7890".into(), ..Default::default() }, true, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("socks5://"), "{err}");
+        // http / https / socks5 / socks5h 均可用；URL 内可内嵌认证
+        for url in ["http://user:pass@127.0.0.1:7890", "https://127.0.0.1:8443", "socks5://127.0.0.1:1080", "socks5h://user:pass@127.0.0.1:1080"] {
+            assert!(create_client(&ExtSettings { proxy_mode: "custom".into(), proxy_url: url.into(), ..Default::default() }, true, true).is_ok(), "{url}");
+        }
+
+        // 绕过主机兼容中文逗号 / 换行 / 分号并规范化
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let settings = ExtSettings {
+            proxy_mode: "custom".into(),
+            proxy_url: "socks5://127.0.0.1:1080".into(),
+            proxy_bypass: "localhost\n.internal，foo; bar ,, ".into(),
+            ..Default::default()
+        };
+        save_ext_settings(&conn, &settings).unwrap();
+        let loaded = load_ext_settings(&conn).unwrap();
+        assert_eq!(loaded.proxy_bypass, "localhost,.internal,foo,bar");
+    }
+
+    #[tokio::test]
+    async fn socks5_proxy_carries_http_requests_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 极简 SOCKS5 服务：完成无认证握手 + CONNECT 应答后直接返回一个 HTTP 响应
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let mut methods = vec![0u8; hdr[1] as usize];
+            sock.read_exact(&mut methods).await.unwrap();
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 4];
+            sock.read_exact(&mut req).await.unwrap();
+            match req[3] {
+                0x01 => {
+                    let mut a = [0u8; 4];
+                    sock.read_exact(&mut a).await.unwrap();
+                }
+                0x03 => {
+                    let mut l = [0u8; 1];
+                    sock.read_exact(&mut l).await.unwrap();
+                    let mut d = vec![0u8; l[0] as usize];
+                    sock.read_exact(&mut d).await.unwrap();
+                }
+                0x04 => {
+                    let mut a = [0u8; 16];
+                    sock.read_exact(&mut a).await.unwrap();
+                }
+                _ => {}
+            }
+            let mut port = [0u8; 2];
+            sock.read_exact(&mut port).await.unwrap();
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let settings = ExtSettings {
+            proxy_mode: "custom".into(),
+            proxy_url: format!("socks5://{addr}"),
+            ..Default::default()
+        };
+        let client = create_client(&settings, false, true).unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(8), client.get("http://192.0.2.10/ping").send())
+            .await
+            .expect("请求超时")
+            .expect("SOCKS5 代理请求失败");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), "ok");
     }
 }

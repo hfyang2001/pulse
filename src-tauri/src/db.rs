@@ -9,11 +9,11 @@ use crate::cookies;
 use crate::error::{PulseError, PulseResult};
 use crate::models::{
     ApiSpec, AppSettings, AuthConfig, BodyField, Cookie, Environment, Folder, FolderDeleteResult,
-    HistoryItem, HistoryRequest, KV, Project, ProjectTree, ProjectUpdate,
+    HistoryItem, HistoryRequest, HistoryResolved, KV, Project, ProjectTree, ProjectUpdate,
 };
 
 /// Latest schema version written to `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// Baseline schema (v0): the tables shipped with the first MVP. Fresh databases start here and are
 /// upgraded by the sequential migrations below, so new installs and upgraded installs share one path.
@@ -405,6 +405,61 @@ const MIGRATION_V10: &str = r#"
 ALTER TABLE selftest_reports ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';
 "#;
 
+/// v11: 敏感变量标记（variables.secret）、收藏夹、目录级 Auth/脚本继承（folders 三列）、
+/// Mock 数据生成模式（gen_mode / gen_rules / script）与历史筛选复合索引。
+const MIGRATION_V11: &str = r#"
+ALTER TABLE variables ADD COLUMN secret INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE folders ADD COLUMN auth_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE folders ADD COLUMN pre_script TEXT NOT NULL DEFAULT '';
+ALTER TABLE folders ADD COLUMN post_script TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE mock_rules ADD COLUMN gen_mode TEXT NOT NULL DEFAULT 'static';
+ALTER TABLE mock_rules ADD COLUMN gen_rules TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mock_rules ADD COLUMN script TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS favorites (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'request',
+  ref_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  group_name TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_favorites_project ON favorites(project_id, group_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_project_created ON history(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_project_status ON history(project_id, status, created_at DESC);
+"#;
+
+/// v12: 接口变更记录表（保存/删除接口时记录字段级差异）与参考响应公共响应引用列。
+const MIGRATION_V12: &str = r#"
+ALTER TABLE response_examples ADD COLUMN common_ref TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS interface_changes (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  interface_id TEXT NOT NULL,
+  interface_name TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT 'update',
+  summary TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_interface_changes_interface ON interface_changes(interface_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_interface_changes_project ON interface_changes(project_id, created_at DESC);
+"#;
+
+/// v13: 历史记录保存本次实际发送快照（动态变量已解析的 URL / 请求头（敏感头脱敏）/ 请求体文本）。
+const MIGRATION_V13: &str = r#"
+ALTER TABLE history ADD COLUMN resolved_request_json TEXT NOT NULL DEFAULT '';
+"#;
+
 /// Create baseline tables if missing and run pending migrations.
 pub fn init(conn: &Connection) -> PulseResult<()> {
     conn.execute_batch(BASELINE)?;
@@ -453,6 +508,9 @@ pub fn migrate(conn: &Connection) -> PulseResult<()> {
             7 => MIGRATION_V8,
             8 => MIGRATION_V9,
             9 => MIGRATION_V10,
+            10 => MIGRATION_V11,
+            11 => MIGRATION_V12,
+            12 => MIGRATION_V13,
             _ => return Ok(()),
         };
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -491,6 +549,7 @@ const SETTINGS_TIMEOUT_KEY: &str = "request_timeout_ms";
 const SETTINGS_FOLLOW_KEY: &str = "follow_redirects";
 const SETTINGS_SSL_KEY: &str = "ssl_verify";
 const SETTINGS_NODE_PATH_KEY: &str = "node_path";
+const SETTINGS_JSON_COMMENTS_KEY: &str = "json_comments";
 
 fn parse_setting_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -527,6 +586,11 @@ pub fn get_settings(conn: &Connection) -> PulseResult<AppSettings> {
     if let Some(raw) = read(SETTINGS_NODE_PATH_KEY)? {
         settings.node_path = raw.trim().to_string();
     }
+    if let Some(raw) = read(SETTINGS_JSON_COMMENTS_KEY)? {
+        if let Some(v) = parse_setting_bool(&raw) {
+            settings.json_comments = v;
+        }
+    }
     Ok(settings)
 }
 
@@ -536,11 +600,13 @@ pub fn save_settings(conn: &Connection, settings: &AppSettings) -> PulseResult<(
     let follow = if settings.follow_redirects { "1" } else { "0" }.to_string();
     let ssl = if settings.ssl_verify { "1" } else { "0" }.to_string();
     let node_path = settings.node_path.trim().to_string();
+    let json_comments = if settings.json_comments { "1" } else { "0" }.to_string();
     for (key, value) in [
         (SETTINGS_TIMEOUT_KEY, timeout),
         (SETTINGS_FOLLOW_KEY, follow),
         (SETTINGS_SSL_KEY, ssl),
         (SETTINGS_NODE_PATH_KEY, node_path),
+        (SETTINGS_JSON_COMMENTS_KEY, json_comments),
     ] {
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1092,6 +1158,7 @@ pub fn set_env_var(conn: &Connection, env_id: &str, key: &str, value: &str) -> P
             value: value.to_string(),
             description: String::new(),
             enabled: true,
+            secret: false,
         });
     }
     env.updated_at = now;
@@ -1283,6 +1350,8 @@ pub struct NewHistory<'a> {
     pub method: &'a str,
     pub url: &'a str,
     pub request_json: &'a str,
+    /// 本次实际发送快照的 JSON（空串表示不保存，如旧测试 / 导入数据）。
+    pub resolved_request_json: &'a str,
     pub status: Option<i64>,
     pub ttfb_ms: f64,
     pub total_ms: f64,
@@ -1293,10 +1362,10 @@ pub struct NewHistory<'a> {
 
 pub fn insert_history(conn: &Connection, h: &NewHistory<'_>) -> PulseResult<()> {
     conn.execute(
-        "INSERT INTO history (id, project_id, interface_id, name, method, url, request_json, status, ttfb_ms, total_ms, size_bytes, error, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO history (id, project_id, interface_id, name, method, url, request_json, resolved_request_json, status, ttfb_ms, total_ms, size_bytes, error, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
-            h.id, h.project_id, h.interface_id, h.name, h.method, h.url, h.request_json, h.status,
+            h.id, h.project_id, h.interface_id, h.name, h.method, h.url, h.request_json, h.resolved_request_json, h.status,
             h.ttfb_ms, h.total_ms, h.size_bytes, h.error, h.created_at
         ],
     )?;
@@ -1310,6 +1379,12 @@ pub fn insert_history(conn: &Connection, h: &NewHistory<'_>) -> PulseResult<()> 
 
 fn row_to_history(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
     let request_json: String = row.get(11)?;
+    let resolved_json: String = row.get(13)?;
+    let resolved = if resolved_json.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<HistoryResolved>(&resolved_json).ok()
+    };
     Ok(HistoryItem {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1335,10 +1410,11 @@ fn row_to_history(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
             body_file: String::new(),
             graphql_variables: String::new(),
         }),
+        resolved,
     })
 }
 
-const HISTORY_SELECT: &str = "SELECT id, project_id, interface_id, name, method, url, status, ttfb_ms, total_ms, size_bytes, error, request_json, created_at FROM history ";
+const HISTORY_SELECT: &str = "SELECT id, project_id, interface_id, name, method, url, status, ttfb_ms, total_ms, size_bytes, error, request_json, created_at, resolved_request_json FROM history ";
 
 pub fn list_history(conn: &Connection, project_id: Option<&str>, limit: u32) -> PulseResult<Vec<HistoryItem>> {
     let limit = limit.clamp(1, 2000) as i64;
@@ -1371,6 +1447,114 @@ pub fn clear_history(conn: &Connection, project_id: Option<&str>) -> PulseResult
         Some(pid) => conn.execute("DELETE FROM history WHERE project_id = ?1", params![pid])?,
         None => conn.execute("DELETE FROM history", [])?,
     };
+    Ok(n)
+}
+
+/// 历史服务端筛选条件（关键字 / 方法 / 状态段 / 失败请求 / 时间范围 / 分页）。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryFilter {
+    pub project_id: Option<String>,
+    pub keyword: String,
+    pub method: String,
+    pub status_min: Option<u16>,
+    pub status_max: Option<u16>,
+    pub error_only: bool,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub items: Vec<HistoryItem>,
+    pub total: u32,
+}
+
+fn escape_like(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// 把筛选条件编译成 WHERE 子句 + 绑定参数；关键字对名称 / URL / 方法 / 状态码做不区分大小写匹配。
+fn history_where(filter: &HistoryFilter) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value as V;
+    let mut conds: Vec<String> = Vec::new();
+    let mut args: Vec<V> = Vec::new();
+    if let Some(pid) = filter.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        conds.push("project_id = ?".into());
+        args.push(V::Text(pid.to_string()));
+    }
+    let method = filter.method.trim().to_ascii_uppercase();
+    if !method.is_empty() {
+        conds.push("UPPER(method) = ?".into());
+        args.push(V::Text(method));
+    }
+    if filter.error_only {
+        conds.push("status IS NULL".into());
+    } else {
+        if let Some(min) = filter.status_min {
+            conds.push("status IS NOT NULL AND status >= ?".into());
+            args.push(V::Integer(min as i64));
+        }
+        if let Some(max) = filter.status_max {
+            conds.push("status IS NOT NULL AND status <= ?".into());
+            args.push(V::Integer(max as i64));
+        }
+    }
+    if let Some(from) = filter.from.filter(|v| *v > 0) {
+        conds.push("created_at >= ?".into());
+        args.push(V::Integer(from));
+    }
+    if let Some(to) = filter.to.filter(|v| *v > 0) {
+        conds.push("created_at <= ?".into());
+        args.push(V::Integer(to));
+    }
+    let kw = filter.keyword.trim().to_ascii_lowercase();
+    if !kw.is_empty() {
+        let like = format!("%{}%", escape_like(&kw));
+        conds.push(
+            "(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(url) LIKE ? ESCAPE '\\' OR LOWER(method) LIKE ? ESCAPE '\\' OR COALESCE(CAST(status AS TEXT), 'err') LIKE ? ESCAPE '\\')".into(),
+        );
+        for _ in 0..4 {
+            args.push(V::Text(like.clone()));
+        }
+    }
+    let clause = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
+    (clause, args)
+}
+
+/// 服务端分页查询历史：避免前端一次性拉全量后自行过滤，万级历史也能稳定响应。
+pub fn history_page(conn: &Connection, filter: &HistoryFilter) -> PulseResult<HistoryPage> {
+    let (where_sql, args) = history_where(filter);
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM history {where_sql}"),
+        rusqlite::params_from_iter(args.iter()),
+        |r| r.get(0),
+    )?;
+    let limit = if filter.limit == 0 { 100 } else { filter.limit.min(2000) } as i64;
+    let offset = filter.offset as i64;
+    let sql = format!("{HISTORY_SELECT} {where_sql} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?");
+    let mut page_args = args;
+    page_args.push(rusqlite::types::Value::Integer(limit));
+    page_args.push(rusqlite::types::Value::Integer(offset));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(page_args.iter()), row_to_history)?;
+    let mut items = Vec::new();
+    for r in rows {
+        items.push(r?);
+    }
+    Ok(HistoryPage { items, total: total.max(0) as u32 })
+}
+
+/// 按当前筛选条件清空历史（不传筛选等价于清空项目全部历史）。
+pub fn clear_history_filtered(conn: &Connection, filter: &HistoryFilter) -> PulseResult<usize> {
+    let (where_sql, args) = history_where(filter);
+    let n = conn.execute(
+        &format!("DELETE FROM history {where_sql}"),
+        rusqlite::params_from_iter(args.iter()),
+    )?;
     Ok(n)
 }
 
@@ -1486,6 +1670,7 @@ mod tests {
                 method: "GET",
                 url: "https://example.com",
                 request_json: r#"{"method":"GET","url":"https://example.com","headers":[],"auth":{"kind":"none","token":"","username":"","password":""},"bodyType":"none","body":""}"#,
+                resolved_request_json: "",
                 status: Some(200),
                 ttfb_ms: 1.0,
                 total_ms: 2.0,
@@ -1504,6 +1689,82 @@ mod tests {
         assert_eq!(list_interfaces(&conn, "p1").unwrap().len(), 0);
         assert_eq!(list_environments(&conn, "p1").unwrap().len(), 0);
         assert_eq!(list_history(&conn, Some("p1"), 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn history_page_filters_and_clears_by_filter() {
+        let conn = setup();
+        insert_project(&conn, &project("p1", "Demo")).unwrap();
+        insert_project(&conn, &project("p2", "Other")).unwrap();
+        let req = r#"{"method":"GET","url":"https://example.com","headers":[],"auth":{"kind":"none"},"bodyType":"none","body":""}"#;
+        let rows = [
+            ("h1", "p1", "GET", "/api/order/create", Some(200), 100),
+            ("h2", "p1", "POST", "/api/order/create", Some(500), 200),
+            ("h3", "p1", "POST", "/api/stock", None, 300),
+            ("h4", "p1", "DELETE", "/api/order/cancel", Some(404), 400),
+            ("h5", "p2", "GET", "/api/order", Some(200), 500),
+        ];
+        for (id, pid, method, url, status, ts) in rows {
+            insert_history(
+                &conn,
+                &NewHistory {
+                    id,
+                    project_id: Some(pid),
+                    interface_id: None,
+                    name: "x",
+                    method,
+                    url,
+                    request_json: req,
+                    resolved_request_json: "",
+                    status,
+                    ttfb_ms: 1.0,
+                    total_ms: 1.0,
+                    size_bytes: 1,
+                    error: None,
+                    created_at: ts,
+                },
+            )
+            .unwrap();
+        }
+        let page = history_page(
+            &conn,
+            &HistoryFilter { project_id: Some("p1".into()), keyword: "order".into(), method: "POST".into(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, "h2");
+
+        let page = history_page(
+            &conn,
+            &HistoryFilter { project_id: Some("p1".into()), status_min: Some(400), status_max: Some(599), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(page.total, 2);
+
+        let page = history_page(
+            &conn,
+            &HistoryFilter { project_id: Some("p1".into()), error_only: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, "h3");
+
+        let page = history_page(
+            &conn,
+            &HistoryFilter { project_id: Some("p1".into()), limit: 2, offset: 1, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(page.total, 4);
+        assert_eq!(page.items.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec!["h3", "h2"]);
+
+        let n = clear_history_filtered(
+            &conn,
+            &HistoryFilter { project_id: Some("p1".into()), method: "POST".into(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(history_page(&conn, &HistoryFilter { project_id: Some("p1".into()), ..Default::default() }).unwrap().total, 2);
+        assert_eq!(history_page(&conn, &HistoryFilter { project_id: Some("p2".into()), ..Default::default() }).unwrap().total, 1);
     }
 
     #[test]
@@ -1764,8 +2025,8 @@ mod tests {
             name: "dev".into(),
             variables: vec![
                 KV::pair("baseUrl", "http://x"),
-                KV { key: "accessToken".into(), value: "old".into(), description: String::new(), enabled: true },
-                KV { key: "disabledFlag".into(), value: "1".into(), description: String::new(), enabled: false },
+                KV { key: "accessToken".into(), value: "old".into(), description: String::new(), enabled: true, secret: false },
+                KV { key: "disabledFlag".into(), value: "1".into(), description: String::new(), enabled: false, secret: false },
             ],
             created_at: 1,
             updated_at: 1,
@@ -2132,8 +2393,14 @@ mod tests {
         let conn = setup();
         assert_eq!(get_settings(&conn).unwrap(), AppSettings::default());
 
-        // custom values roundtrip
-        let custom = AppSettings { request_timeout_ms: 5_000, follow_redirects: false, ssl_verify: false, ..AppSettings::default() };
+        // custom values roundtrip（含兼容带注释 JSON 开关）
+        let custom = AppSettings {
+            request_timeout_ms: 5_000,
+            follow_redirects: false,
+            ssl_verify: false,
+            json_comments: true,
+            ..AppSettings::default()
+        };
         save_settings(&conn, &custom).unwrap();
         assert_eq!(get_settings(&conn).unwrap(), custom);
 
@@ -2270,5 +2537,116 @@ mod tests {
         let (cat2, tags2): (String, String) = conn.query_row("SELECT category, tags FROM cases WHERE id = 'c10'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(cat2, "正向");
         assert_eq!(tags2, "[]");
+    }
+
+    #[test]
+    fn migrates_v12_history_to_v13_with_resolved_snapshot_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(BASELINE).unwrap();
+        for (v, sql) in [
+            MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
+            MIGRATION_V7, MIGRATION_V8, MIGRATION_V9, MIGRATION_V10, MIGRATION_V11, MIGRATION_V12,
+        ]
+        .iter()
+        .enumerate()
+        {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (v as i64) + 1).unwrap();
+        }
+        assert_eq!(user_version(&conn).unwrap(), 12);
+        // v12 的 history 没有 resolved_request_json 列，先写入一条旧记录
+        conn.execute(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES ('p1', '旧项目', '', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history (id, project_id, interface_id, name, method, url, request_json, status, ttfb_ms, total_ms, size_bytes, error, created_at)
+             VALUES ('old', 'p1', NULL, '旧记录', 'POST', 'https://example.com/{{id}}', '{}', 200, 1.0, 2.0, 10, NULL, 5)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        let old = list_history(&conn, Some("p1"), 10).unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].url, "https://example.com/{{id}}");
+        assert!(old[0].resolved.is_none(), "旧记录没有实际快照");
+
+        // 新记录写入 resolved_request_json → 列表与分页都能读出解析后的快照
+        let resolved_json = r#"{"url":"https://example.com/u-1","finalUrl":"https://example.com/u-1","headers":[{"key":"Authorization","value":"Bearer ***","description":"","enabled":true,"secret":false}],"body":"{\"id\":\"u-1\"}","bodyTruncated":false,"bodySize":12,"bodyBinary":false}"#;
+        insert_history(
+            &conn,
+            &NewHistory {
+                id: "new",
+                project_id: Some("p1"),
+                interface_id: None,
+                name: "新记录",
+                method: "POST",
+                url: "https://example.com/{{$uuid}}",
+                request_json: r#"{"method":"POST","url":"https://example.com/{{$uuid}}","body":"{\"id\":\"{{$uuid}}\"}"}"#,
+                resolved_request_json: resolved_json,
+                status: Some(200),
+                ttfb_ms: 1.0,
+                total_ms: 2.0,
+                size_bytes: 10,
+                error: None,
+                created_at: 6,
+            },
+        )
+        .unwrap();
+        let page = history_page(&conn, &HistoryFilter { project_id: Some("p1".into()), ..Default::default() }).unwrap();
+        assert_eq!(page.total, 2);
+        let fresh = page.items.iter().find(|h| h.id == "new").unwrap();
+        let rv = fresh.resolved.as_ref().expect("新记录应有实际快照");
+        assert_eq!(rv.url, "https://example.com/u-1");
+        assert_eq!(rv.body, r#"{"id":"u-1"}"#);
+        assert_eq!(rv.headers[0].value, "Bearer ***");
+        assert!(!rv.body_truncated);
+    }
+
+    #[test]
+    fn history_resolved_json_roundtrips_and_bad_json_is_ignored() {
+        let conn = setup();
+        insert_project(&conn, &project("p1", "Demo")).unwrap();
+        let resolved = HistoryResolved {
+            url: "https://example.com/api?ts=1700".into(),
+            final_url: "https://cdn.example.com/api?ts=1700".into(),
+            headers: vec![KV::pair("Content-Type", "application/json"), KV::pair("Cookie", "***")],
+            body: r#"{"name":"张三"}"#.into(),
+            body_truncated: true,
+            body_size: 70000,
+            body_binary: false,
+        };
+        let resolved_json = serde_json::to_string(&resolved).unwrap();
+        for (id, resolved_json, ts) in [("h1", resolved_json.as_str(), 10i64), ("h2", "not-json", 20i64)] {
+            insert_history(
+                &conn,
+                &NewHistory {
+                    id,
+                    project_id: Some("p1"),
+                    interface_id: None,
+                    name: "x",
+                    method: "POST",
+                    url: "https://example.com/api?ts={{$timestamp}}",
+                    request_json: r#"{"method":"POST","url":"https://example.com/api?ts={{$timestamp}}"}"#,
+                    resolved_request_json: resolved_json,
+                    status: Some(200),
+                    ttfb_ms: 1.0,
+                    total_ms: 1.0,
+                    size_bytes: 1,
+                    error: None,
+                    created_at: ts,
+                },
+            )
+            .unwrap();
+        }
+        let list = list_history(&conn, Some("p1"), 10).unwrap();
+        assert_eq!(list.len(), 2);
+        let good = list.iter().find(|h| h.id == "h1").unwrap();
+        assert_eq!(good.resolved.as_ref().unwrap(), &resolved);
+        assert!(list.iter().find(|h| h.id == "h2").unwrap().resolved.is_none(), "坏 JSON 不应导致查询失败");
     }
 }

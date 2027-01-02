@@ -189,6 +189,7 @@ pub fn apply_variant_to_payload(v: &CaseVariant, payload: &mut crate::models::Re
                 value: kv.value.clone(),
                 description: kv.description.clone(),
                 enabled: true,
+                secret: kv.secret,
             });
         }
     }
@@ -1388,7 +1389,7 @@ fn parse_url_query(url: &str) -> Vec<KV> {
         if let Some(hit) = out.iter_mut().find(|x| x.key == key) {
             hit.value = v.to_string();
         } else {
-            out.push(KV { key, value: v.to_string(), description: String::new(), enabled: true });
+            out.push(KV { key, value: v.to_string(), description: String::new(), enabled: true, secret: false });
         }
     }
     out
@@ -1553,7 +1554,7 @@ pub fn sync_case_from_spec(case: &mut TestCase, spec: &ApiSpec, opts: &SyncCaseO
         }
         for dp in spec.design_params.query.iter().filter(|k| k.enabled && !k.key.trim().is_empty()) {
             if !iface_params.iter().any(|x| x.key == dp.key.trim()) {
-                iface_params.push(KV { key: dp.key.trim().to_string(), value: dp.example.clone(), description: dp.description.clone(), enabled: true });
+                iface_params.push(KV { key: dp.key.trim().to_string(), value: dp.example.clone(), description: dp.description.clone(), enabled: true, secret: false });
             }
         }
 
@@ -1568,7 +1569,7 @@ pub fn sync_case_from_spec(case: &mut TestCase, spec: &ApiSpec, opts: &SyncCaseO
         let mut iface_headers: Vec<KV> = spec.headers.clone();
         for dh in spec.design_params.headers.iter().filter(|k| k.enabled && !k.key.trim().is_empty()) {
             if !iface_headers.iter().any(|x| x.key.trim().eq_ignore_ascii_case(dh.key.trim())) {
-                iface_headers.push(KV { key: dh.key.trim().to_string(), value: dh.example.clone(), description: dh.description.clone(), enabled: true });
+                iface_headers.push(KV { key: dh.key.trim().to_string(), value: dh.example.clone(), description: dh.description.clone(), enabled: true, secret: false });
             }
         }
         let cur_headers = if ov.headers.is_empty() { spec.headers.clone() } else { ov.headers.clone() };

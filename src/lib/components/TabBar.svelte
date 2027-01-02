@@ -10,6 +10,34 @@
   let stripEl = $state<HTMLDivElement | null>(null);
   let atStart = $state(true);
   let atEnd = $state(true);
+  // P2-2：标签拖出为独立窗口
+  let dragKey = $state<string | null>(null);
+  let tearAway = $state(false);
+
+  function onTabDragStart(e: DragEvent, key: string) {
+    dragKey = key;
+    tearAway = false;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", key);
+    }
+  }
+
+  function onTabDrag(e: DragEvent) {
+    if (!dragKey) return;
+    // 拖到标签栏下方深处或窗口外，视为「拖出为新窗口」
+    if (e.clientY > 96 || e.clientY <= 0 || e.clientX <= 0 || e.clientX >= window.innerWidth) {
+      if (!tearAway) tearAway = true;
+    }
+  }
+
+  function onTabDragEnd(e: DragEvent, key: string) {
+    const tear =
+      tearAway || e.clientY <= 0 || e.clientY > 96 || e.clientX <= 0 || e.clientX >= window.innerWidth;
+    dragKey = null;
+    tearAway = false;
+    if (tear && app.tabs.length > 1) void app.popoutTab(key);
+  }
 
   function updateOverflow() {
     const el = stripEl;
@@ -93,6 +121,12 @@
     e.preventDefault();
     const others = app.tabs.filter((x) => x.key !== t.key).map((x) => x.key);
     const items: MenuItem[] = [
+      {
+        label: "在新窗口打开",
+        icon: "box",
+        group: "copy",
+        action: () => void app.popoutTab(t.key),
+      },
       { label: "关闭", icon: "close", shortcut: "中键", group: "close", action: () => void app.requestCloseTab(t.key) },
       {
         label: "关闭其他标签",
@@ -145,15 +179,19 @@
     {#each app.tabs as t (t.key)}
       <button
         type="button"
-        class={["tab", { active: t.key === app.activeTabKey, quick: t.kind === "quick" }]}
+        class={["tab", { active: t.key === app.activeTabKey, quick: t.kind === "quick", tearing: dragKey === t.key && tearAway }]}
         role="tab"
         aria-selected={t.key === app.activeTabKey}
+        draggable="true"
         onclick={() => onTabClick(t.key)}
+        ondragstart={(e) => onTabDragStart(e, t.key)}
+        ondrag={(e) => onTabDrag(e)}
+        ondragend={(e) => onTabDragEnd(e, t.key)}
         onauxclick={(e) => {
           if (e.button === 1) void app.requestCloseTab(t.key);
         }}
         oncontextmenu={(e) => openMenu(e, t)}
-        title={tabTitle(t)}
+        title={`${tabTitle(t)}（拖到标签栏外可在新窗口打开；右键菜单同）`}
       >
         {#if t.kind === "quick"}
           <span class="tmethod quick" title="快捷请求（未保存为接口）"><Icon name="bolt" size={11} /></span>
@@ -219,6 +257,16 @@
           onclick={() => app.setView("design")}
         >
           <Icon name="edit" size={12} /> 设计
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={app.activeView === "changes"}
+          class={["view-btn", { active: app.activeView === "changes" }]}
+          onclick={() => app.setView("changes")}
+          title="接口变更记录：查看每次保存 / 删除的字段级差异"
+        >
+          <Icon name="history" size={12} /> 变更
         </button>
       </div>
     {:else if app.activeTab.kind === "case"}
@@ -319,6 +367,11 @@
     background: var(--hover);
     color: var(--text);
   }
+  .tab.tearing {
+    opacity: 0.45;
+    border-style: dashed;
+    border-color: var(--accent-border);
+  }
   .tab.active {
     background: var(--panel);
     color: var(--text-strong);
@@ -382,6 +435,15 @@
   }
   :global([data-theme="light"]) .tmethod.quick {
     color: #b45309;
+  }
+  /* 亮色主题：用例 / 模型标签的紫色系改用深一档色阶，保证浅底可读 */
+  :global([data-theme="light"]) .tmethod.t-case,
+  :global([data-theme="light"]) .case-badge-lbl {
+    color: #7e22ce;
+  }
+  :global([data-theme="light"]) .tmethod.t-model,
+  :global([data-theme="light"]) .model-badge-lbl {
+    color: #6d28d9;
   }
 
   .tname {

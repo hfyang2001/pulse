@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::changelog;
 use crate::cookies;
 use crate::db;
 use crate::error::{PulseError, PulseResult};
@@ -197,10 +198,16 @@ pub fn reorder_nodes(
 
 #[tauri::command]
 pub fn move_interface(state: State<'_, AppState>, id: String, folder_id: Option<String>) -> PulseResult<()> {
-    let result = {
+    let result = (|| -> PulseResult<()> {
+        let now = now_ms();
         let conn = lock_db(&state)?;
-        db::move_interface(&conn, &id, folder_id.as_deref(), now_ms())
-    };
+        // 先取移动前的快照，用于写入「所属目录」变更记录
+        let before = db::get_interface(&conn, &id)?;
+        db::with_tx(&conn, |c| {
+            db::move_interface(c, &id, folder_id.as_deref(), now)?;
+            changelog::record_interface_moved(c, &before, folder_id.as_deref(), now)
+        })
+    })();
     if result.is_ok() {
         state.invalidate_search();
     }
@@ -209,10 +216,14 @@ pub fn move_interface(state: State<'_, AppState>, id: String, folder_id: Option<
 
 #[tauri::command]
 pub fn duplicate_interface(state: State<'_, AppState>, id: String) -> PulseResult<ApiSpec> {
-    let result = {
+    let result = (|| -> PulseResult<ApiSpec> {
+        let now = now_ms();
         let conn = lock_db(&state)?;
-        db::duplicate_interface(&conn, &id, &Uuid::new_v4().to_string(), now_ms())
-    };
+        let copy = db::duplicate_interface(&conn, &id, &Uuid::new_v4().to_string(), now)?;
+        // 副本已创建，变更记录失败不阻断主流程
+        let _ = changelog::record_interface_saved(&conn, None, &copy, now);
+        Ok(copy)
+    })();
     if result.is_ok() {
         state.invalidate_search();
     }
@@ -259,10 +270,15 @@ pub fn save_interface(state: State<'_, AppState>, mut spec: ApiSpec) -> PulseRes
         }
     }
     spec.tags = tags;
-    let result = {
+    let result = (|| -> PulseResult<()> {
         let conn = lock_db(&state)?;
-        db::upsert_interface(&conn, &mut spec)
-    };
+        // 保存前读取旧接口，按字段差异写入接口变更记录（新建时 before 为 None）
+        let before = db::get_interface(&conn, &spec.id).ok();
+        db::with_tx(&conn, |c| {
+            db::upsert_interface(c, &mut spec)?;
+            changelog::record_interface_saved(c, before.as_ref(), &spec, now)
+        })
+    })();
     if result.is_ok() {
         state.invalidate_search();
     }
@@ -272,10 +288,18 @@ pub fn save_interface(state: State<'_, AppState>, mut spec: ApiSpec) -> PulseRes
 
 #[tauri::command]
 pub fn delete_interface(state: State<'_, AppState>, id: String) -> PulseResult<()> {
-    let result = {
+    let result = (|| -> PulseResult<()> {
+        let now = now_ms();
         let conn = lock_db(&state)?;
-        db::delete_interface(&conn, &id)
-    };
+        let before = db::get_interface(&conn, &id).ok();
+        db::with_tx(&conn, |c| {
+            db::delete_interface(c, &id)?;
+            if let Some(b) = before.as_ref() {
+                changelog::record_interface_deleted(c, b, now)?;
+            }
+            Ok(())
+        })
+    })();
     if result.is_ok() {
         state.invalidate_search();
     }
@@ -479,6 +503,10 @@ async fn prepare_request(state: &AppState, payload: RequestPayload) -> PulseResu
         if let Some(pid) = project_id {
             crate::vars::apply_common_params(&conn, pid, &mut effective)?;
         }
+        // P1-3：接口 Auth 为 inherit 时继承目录鉴权（找不到回退 none）
+        if interface_id.is_some() {
+            crate::folder_cfg::apply_folder_auth(&conn, folder_id.as_deref(), &mut effective.auth);
+        }
         (vars, settings, ext_settings, effective)
     };
     let resolved = http::resolve_request_options(&settings, &effective);
@@ -503,6 +531,8 @@ async fn prepare_request(state: &AppState, payload: RequestPayload) -> PulseResu
     effective.timeout_ms = Some(resolved.timeout_ms);
     effective.follow_redirects = Some(resolved.follow_redirects);
     effective.ssl_verify = Some(resolved.ssl_verify);
+    // 兼容带注释的 JSON：发送 / 生成 cURL / 生成代码前自动去除 JSON 注释
+    http::apply_json_comment_compat(&mut effective, settings.json_comments);
 
     let mut vars = vars;
     if let Ok(conn) = lock_db(state) {
@@ -730,32 +760,27 @@ async fn run_request(
         if let Some(pid) = project_id {
             crate::vars::apply_common_params(&conn, pid, &mut effective)?;
         }
+        // P1-3：接口 Auth 为 inherit 时继承目录鉴权（找不到回退 none）
+        if interface_id.is_some() {
+            crate::folder_cfg::apply_folder_auth(&conn, folder_id.as_deref(), &mut effective.auth);
+        }
         (vars, settings, ext_settings, effective)
     };
     let resolved = http::resolve_request_options(&settings, &effective);
     let client = state.client_for_settings(&ext_settings, resolved.follow_redirects, resolved.ssl_verify)?;
 
-    // 前置脚本：在请求构建与变量替换前执行，可临时覆盖变量 / 写回环境或全局变量
+    // 前置脚本：在请求构建与变量替换前执行（公共脚本库 → 目录继承 → 接口脚本）
     let mut console_logs: Vec<String> = Vec::new();
-    let (pre_script, post_script) = match interface_id {
+    let (pre_full, post_full) = match interface_id {
         Some(iid) => match lock_db(state) {
-            Ok(conn) => match crate::script::get_scripts(&conn, iid) {
-                Ok(sc) => (sc.pre_script, sc.post_script),
+            Ok(conn) => match crate::script::effective_scripts(&conn, iid) {
+                Ok(pair) => pair,
                 Err(_) => (String::new(), String::new()),
             },
             Err(_) => (String::new(), String::new()),
         },
         None => (String::new(), String::new()),
     };
-    let common_source = match project_id {
-        Some(pid) => lock_db(state)
-            .ok()
-            .and_then(|conn| crate::testing::common_scripts_source(&conn, pid).ok())
-            .unwrap_or_default(),
-        None => String::new(),
-    };
-    let pre_full = crate::runner::compose_script_source(&common_source, &pre_script);
-    let post_full = crate::runner::compose_script_source(&common_source, &post_script);
     if !pre_full.trim().is_empty() {
         let merged_env = match lock_db(state) {
             Ok(conn) => crate::vars::merged_env_vars(&conn, project_id, env_id),
@@ -816,6 +841,8 @@ async fn run_request(
     effective.timeout_ms = Some(resolved.timeout_ms);
     effective.follow_redirects = Some(resolved.follow_redirects);
     effective.ssl_verify = Some(resolved.ssl_verify);
+    // 兼容带注释的 JSON：发送前自动移除 JSON Raw 请求体中的注释
+    http::apply_json_comment_compat(&mut effective, settings.json_comments);
     if let Ok(conn) = lock_db(state) {
         let mctx = crate::vars::interface_match_ctx(&conn, interface_id);
         crate::vars::apply_channel_base_url_with_ctx(&conn, project_id, env_id, &effective.url, &mctx, &mut vars);
@@ -831,6 +858,8 @@ async fn run_request(
     }
     // 在注入 Cookie 之后捕获，响应里展示实际发出的请求头
     let request_headers: Vec<KV> = built.headers.iter().map(|(k, v)| KV::pair(k, v)).collect();
+    // 实际请求体快照（动态变量已在本轮构建中解析）：响应「实际请求」页签与历史记录共用
+    let captured_body = http::capture_request_body(built.body.as_deref());
     let request_size_bytes = built.headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>()
         + built.body.as_ref().map(|b| b.len()).unwrap_or(0);
 
@@ -961,6 +990,17 @@ async fn run_request(
     }
 
     let mut history_id: Option<String> = None;
+    // 历史实际快照：解析后的初始 URL、最终 URL、脱敏请求头与实际请求体文本（重发仍使用模板重新解析）
+    let resolved_snapshot = HistoryResolved {
+        url: built.url.clone(),
+        final_url: raw.final_url.clone(),
+        headers: http::masked_headers(&built.headers),
+        body: captured_body.text.clone(),
+        body_truncated: captured_body.truncated,
+        body_size: captured_body.size,
+        body_binary: captured_body.binary,
+    };
+    let resolved_json = serde_json::to_string(&resolved_snapshot).unwrap_or_default();
     if payload.save_history.unwrap_or(true) {
         let hid = Uuid::new_v4().to_string();
         let snapshot = HistoryRequest {
@@ -989,6 +1029,7 @@ async fn run_request(
                 method: &payload.method,
                 url: &payload.url,
                 request_json: &request_json,
+                resolved_request_json: &resolved_json,
                 status: Some(raw.status as i64),
                 ttfb_ms: raw.ttfb_ms,
                 total_ms: raw.total_ms,
@@ -1033,6 +1074,11 @@ async fn run_request(
         final_url: raw.final_url,
         request_headers,
         unresolved: built.unresolved,
+        request_url: built.url,
+        request_body: captured_body.text,
+        request_body_truncated: captured_body.truncated,
+        request_body_size: captured_body.size,
+        request_body_binary: captured_body.binary,
         cookies_saved,
         request_size_bytes,
         body_b64,
@@ -1262,6 +1308,7 @@ async fn run_collection_item(
     effective.timeout_ms = Some(resolved.timeout_ms);
     effective.follow_redirects = Some(resolved.follow_redirects);
     effective.ssl_verify = Some(resolved.ssl_verify);
+    http::apply_json_comment_compat(&mut effective, settings.json_comments);
     match http::build_request(&effective, vars) {
         Ok(mut built) => {
             item.url = built.url.clone();
@@ -1383,21 +1430,44 @@ pub async fn run_collection(
 // ===================== .pulse export / import =====================
 
 #[tauri::command]
-pub fn export_pulse(state: State<'_, AppState>, project_id: String, path: String) -> PulseResult<String> {
+pub fn export_pulse(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+    password: Option<String>,
+    include_secrets: Option<bool>,
+) -> PulseResult<String> {
     let path = if path.to_ascii_lowercase().ends_with(".pulse") { path } else { format!("{path}.pulse") };
     let pkg = {
         let conn = lock_db(&state)?;
-        // v2: includes the folder tree, the project icon and each interface's folderId
+        // v3: 目录树 + 接口 + 环境 + 完整项目资产（变量/模型/用例/脚本/Mock/数据集/场景/定时/公共脚本）
         package::build_package(&conn, &project_id, now_ms())?
     };
-    let json = serde_json::to_string_pretty(&pkg).map_err(|e| PulseError::Other(e.to_string()))?;
-    fs::write(&path, json)?;
+    // 默认不导出敏感值（Token / 密码 / 标记为敏感的变量值）；需要完整迁移时由界面显式勾选
+    let text = if include_secrets.unwrap_or(false) {
+        serde_json::to_string_pretty(&pkg).map_err(|e| PulseError::Other(e.to_string()))?
+    } else {
+        let mut value = serde_json::to_value(&pkg).map_err(|e| PulseError::Other(e.to_string()))?;
+        crate::secret::scrub_secrets(&mut value);
+        serde_json::to_string_pretty(&value).map_err(|e| PulseError::Other(e.to_string()))?
+    };
+    let pwd = password.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let payload = match pwd {
+        Some(p) => crate::secret::encrypt_text(&text, p)?,
+        None => text,
+    };
+    fs::write(&path, payload)?;
     Ok(path)
 }
 
 #[tauri::command]
-pub fn import_pulse(state: State<'_, AppState>, path: String) -> PulseResult<Project> {
-    let text = fs::read_to_string(&path)?;
+pub fn import_pulse(state: State<'_, AppState>, path: String, password: Option<String>) -> PulseResult<Project> {
+    let raw = fs::read_to_string(&path)?;
+    let text = if crate::secret::is_encrypted(&raw) {
+        crate::secret::decrypt_text(&raw, password.as_deref())?
+    } else {
+        raw
+    };
     let pkg: PulsePackage =
         serde_json::from_str(&text).map_err(|e| PulseError::BadInput(format!("不是有效的 .pulse 文件：{e}")))?;
     let result = {

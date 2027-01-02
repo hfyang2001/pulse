@@ -99,6 +99,8 @@
     contentType: string;
     body: string;
     schemaJson: string;
+    /** 引用的公共响应 ID（非空时状态码 / 报文只读并随公共响应同步） */
+    commonRef: string;
     expanded: boolean;
     dirty: boolean;
     saving: boolean;
@@ -129,10 +131,16 @@
       contentType: e.contentType ?? "application/json",
       body: e.body ?? "",
       schemaJson: e.schemaJson ?? "",
+      commonRef: e.commonRef ?? "",
       expanded: false,
       dirty: false,
       saving: false,
     };
+  }
+
+  function commonNameOf(id: string): string {
+    if (!id) return "";
+    return app.commonResponses.find((r) => r.id === id)?.name ?? "";
   }
 
   const realIfaceId = $derived(app.activeTab?.kind === "interface" ? draft.interfaceId : "");
@@ -169,15 +177,21 @@
     respPick = "";
     const r = app.commonResponses.find((x) => x.id === id);
     if (!r) return;
-    row.name = r.name;
+    // 绑定引用：之后公共响应修改会级联同步到此响应示例
+    row.commonRef = r.id;
+    if (!row.name.trim() || /^响应示例 \d+$/.test(row.name.trim())) row.name = r.name;
     row.statusCode = r.statusCode;
     row.contentType = r.contentType;
     row.body = r.body;
-    if (r.body.trim()) {
-      // 公共响应导入时保留已有 schemaJson 或在界面手动生成
-    }
     row.dirty = true;
-    app.toast(`已导入公共响应「${r.name}」`, "ok");
+    app.toast(`已引用公共响应「${r.name}」：保存后状态码与报文随公共响应自动同步`, "ok");
+    void saveExample(row);
+  }
+
+  function unbindCommon(row: ExRow) {
+    row.commonRef = "";
+    row.dirty = true;
+    void saveExample(row).then(() => app.toast("已解除公共响应引用，当前报文保留为本地快照", "ok"));
   }
 
   async function loadExamples(id: string) {
@@ -221,12 +235,24 @@
         contentType: "application/json",
         body: "{\n  \n}",
         schemaJson: "",
+        commonRef: "",
         expanded: true,
         dirty: true,
         saving: false,
       },
     ];
   }
+
+  // 公共响应被编辑 / 级联同步后，若当前示例无未保存修改则重新拉取最新内容
+  let lastDocsVer = 0;
+  $effect(() => {
+    const ver = app.docsVersion;
+    const id = realIfaceId;
+    if (ver !== lastDocsVer) {
+      lastDocsVer = ver;
+      if (id && loadedIfaceId === id && !examples.some((e) => e.dirty)) void loadExamples(id);
+    }
+  });
 
   async function saveExample(row: ExRow) {
     if (row.saving) return;
@@ -249,6 +275,7 @@
       contentType: row.contentType.trim() || "application/json",
       body: row.body,
       schemaJson: row.schemaJson,
+      commonRef: row.commonRef || "",
       createdAt: 0,
       updatedAt: 0,
     };
@@ -259,8 +286,10 @@
       row.statusCode = saved.statusCode;
       row.contentType = saved.contentType;
       row.body = saved.body ?? row.body;
+      row.schemaJson = saved.schemaJson ?? row.schemaJson;
+      row.commonRef = saved.commonRef ?? row.commonRef;
       row.dirty = false;
-      app.toast("响应示例已保存", "ok");
+      app.toast(row.commonRef ? "响应示例已保存（已引用公共响应）" : "响应示例已保存", "ok");
     } catch (e) {
       app.toast("保存响应示例失败：" + errorText(e), "err");
     } finally {
@@ -636,6 +665,7 @@
                   <span class={["ex-status num", "s-" + statusTone(row.statusCode)]}>{row.statusCode}</span>
                   <span class="ex-name">{row.name || "未命名示例"}</span>
                   <span class="ex-ct mono">{row.contentType}</span>
+                  {#if row.commonRef}<span class="ex-schema-tag">引用公共响应{#if commonNameOf(row.commonRef)}：{commonNameOf(row.commonRef)}{/if}</span>{/if}
                   {#if row.schemaJson}<span class="ex-schema-tag">含字段结构</span>{/if}
                   {#if row.dirty}<span class="ex-dirty">未保存</span>{/if}
                 </button>
@@ -652,22 +682,34 @@
                     </label>
                     <label>
                       <span>状态码</span>
-                      <input class="input mono" type="number" value={row.statusCode} oninput={(e) => { row.statusCode = Number(e.currentTarget.value) || 200; row.dirty = true; }} />
+                      <input class="input mono" type="number" value={row.statusCode} disabled={!!row.commonRef} title={row.commonRef ? "由引用的公共响应维护状态码" : ""} oninput={(e) => { row.statusCode = Number(e.currentTarget.value) || 200; row.dirty = true; }} />
                     </label>
                     <label>
                       <span>Content-Type</span>
-                      <input class="input mono" value={row.contentType} oninput={(e) => { row.contentType = e.currentTarget.value; row.dirty = true; }} placeholder="application/json" spellcheck="false" />
+                      <input class="input mono" value={row.contentType} disabled={!!row.commonRef} title={row.commonRef ? "由引用的公共响应维护" : ""} oninput={(e) => { row.contentType = e.currentTarget.value; row.dirty = true; }} placeholder="application/json" spellcheck="false" />
                     </label>
                   </div>
                   <textarea
                     class="input mono ex-area"
                     rows="7"
                     value={row.body}
+                    readonly={!!row.commonRef}
+                    title={row.commonRef ? "由引用的公共响应维护报文；解除引用后可自由编辑" : ""}
                     oninput={(e) => { row.body = e.currentTarget.value; row.dirty = true; }}
                     placeholder="响应体示例（JSON / 文本）"
                     spellcheck="false"
                     aria-label="响应示例 Body"
                   ></textarea>
+                  {#if row.commonRef}
+                    <div class="common-ref-row">
+                      <span class="common-ref-chip">
+                        <Icon name="link" size={11} />
+                        {commonNameOf(row.commonRef) ? `引用公共响应：${commonNameOf(row.commonRef)}（状态码 / Content-Type / 报文自动同步）` : "引用的公共响应已删除，当前为本地快照"}
+                      </span>
+                      <button type="button" class="btn btn-ghost btn-sm" onclick={() => app.setModule("models")}>编辑公共响应</button>
+                      <button type="button" class="btn btn-ghost btn-sm" onclick={() => unbindCommon(row)}>解除引用</button>
+                    </div>
+                  {/if}
                   {#if row.schemaJson.trim()}
                     <details class="ex-schema-details">
                       <summary>查看字段数据结构定义（{flattenSchema(parseRootSchema(row.schemaJson)).length} 个字段）</summary>
@@ -702,8 +744,8 @@
                       size="sm"
                       width="150px"
                       searchable={false}
-                      placeholder="从公共响应导入"
-                      ariaLabel="从公共响应导入"
+                      placeholder="引用公共响应…"
+                      ariaLabel="引用公共响应"
                     />
                     <button class="btn btn-ghost btn-sm" onclick={() => formatExample(row)}>
                       <Icon name="wand" size={13} /> 美化 JSON
@@ -1641,5 +1683,22 @@
   .ex-schema-details summary {
     cursor: pointer;
     padding: 4px 0;
+  }
+  .common-ref-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .common-ref-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    color: var(--accent-ink);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
   }
 </style>

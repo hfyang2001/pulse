@@ -97,6 +97,16 @@ pub fn delete_common_response(state: State<'_, AppState>, id: String) -> PulseRe
 }
 
 #[tauri::command]
+pub fn list_common_response_refs(
+    state: State<'_, AppState>,
+    project_id: String,
+    common_id: String,
+) -> PulseResult<Vec<docs_c::CommonResponseRefItem>> {
+    let conn = lock_db(&state)?;
+    docs_c::list_common_response_refs(&conn, &project_id, &common_id)
+}
+
+#[tauri::command]
 pub fn list_response_examples(state: State<'_, AppState>, interface_id: String) -> PulseResult<Vec<ResponseExample>> {
     let conn = lock_db(&state)?;
     docs_c::list_response_examples(&conn, &interface_id)
@@ -178,10 +188,13 @@ pub fn export_data(
     project_id: String,
     format: String,
     target_path: String,
+    folder_id: Option<String>,
+    interface_ids: Option<Vec<String>>,
 ) -> PulseResult<String> {
+    let scope = importexport::ExportScope { folder_id, interface_ids };
     let content = {
         let conn = lock_db(&state)?;
-        importexport::export_data(&conn, &project_id, &format)?
+        importexport::export_data_scoped(&conn, &project_id, &format, &scope)?
     };
     let path = target_path.trim();
     if path.is_empty() {

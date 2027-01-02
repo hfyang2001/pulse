@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::db;
 use crate::docs_c::{self, CommonResponse, DataModel, ResponseExample};
 use crate::error::{PulseError, PulseResult};
-use crate::models::{ApiSpec, AuthConfig, BodyField, Folder, KV, Project};
+use crate::models::{ApiDesignParam, ApiSpec, AuthConfig, BodyField, Folder, KV, Project};
 use crate::vars::{self, Variable};
 
 static PATH_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([^{}/]+)\}").unwrap());
@@ -449,7 +449,7 @@ pub fn parse_curl(content: &str) -> PulseResult<ParsedCurl> {
         if key.is_empty() {
             continue;
         }
-        headers.push(KV { key: key.to_string(), value: v, description: String::new(), enabled: true });
+        headers.push(KV { key: key.to_string(), value: v, description: String::new(), enabled: true, secret: false });
     }
     let has_header = |hs: &[KV], name: &str| hs.iter().any(|h| h.key.eq_ignore_ascii_case(name));
     if let Some(ua) = acc.user_agent {
@@ -612,7 +612,7 @@ fn raw_query_pairs_to_params(query: &str) -> Vec<KV> {
         if k.is_empty() {
             continue;
         }
-        out.push(KV { key: k.into_owned(), value: v.into_owned(), description: String::new(), enabled: true });
+        out.push(KV { key: k.into_owned(), value: v.into_owned(), description: String::new(), enabled: true, secret: false });
     }
     out
 }
@@ -750,6 +750,8 @@ struct BundleExample {
     status_code: i64,
     content_type: String,
     body: String,
+    /// 响应结构（JSON Schema 文本，来自 OpenAPI responses schema；其它来源为空）
+    schema_json: String,
 }
 
 struct BundleInterface {
@@ -822,6 +824,77 @@ fn new_spec(project_id: &str, now: i64) -> ApiSpec {
 // 三、导入：入口与落库
 // =====================================================================================
 
+/// 解析导入文档：JSON 优先，失败时回退 YAML（OpenAPI / Swagger / Apifox 常导出 YAML）。
+fn parse_doc_value(content: &str) -> PulseResult<Value> {
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(PulseError::BadInput("导入内容不能为空".into()));
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(v);
+    }
+    serde_yaml_ng::from_str::<Value>(trimmed)
+        .map_err(|e| PulseError::BadInput(format!("导入内容不是合法的 JSON 或 YAML：{e}")))
+}
+
+/// 递归解析 OpenAPI Schema 中的 `$ref`（带环检测与深度上限），返回可直接落库/展示的内联 Schema。
+fn resolve_schema_for_import(root: &Value, schema: &Value, depth: usize, seen: &mut HashSet<String>) -> Value {
+    if depth > 24 {
+        return json!({});
+    }
+    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+        if !seen.insert(r.to_string()) {
+            return json!({});
+        }
+        let resolved = resolve_ref(root, schema).cloned().unwrap_or_else(|| json!({}));
+        let mut out = resolve_schema_for_import(root, &resolved, depth + 1, seen);
+        seen.remove(r);
+        // 合并 $ref 同级的描述等注解（OpenAPI 3.1 合法）
+        if let (Some(src), Some(dst)) = (schema.as_object(), out.as_object_mut()) {
+            for (k, v) in src {
+                if k != "$ref" && !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        return out;
+    }
+    match schema {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), resolve_schema_for_import(root, v, depth + 1, seen)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items.iter().map(|v| resolve_schema_for_import(root, v, depth + 1, seen)).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// 把 Schema 中的 Pulse 内部模型引用注解（`x-pulse-model-ref`）转换为标准 `$ref`，便于被 Apifox/Swagger 还原为模型引用。
+fn schema_with_model_refs(schema: &Value, model_names: &HashMap<String, String>) -> Value {
+    if let Value::Object(map) = schema {
+        if let Some(model_id) = map.get("x-pulse-model-ref").and_then(Value::as_str) {
+            if let Some(name) = model_names.get(model_id) {
+                return json!({ "$ref": format!("#/components/schemas/{name}") });
+            }
+        }
+        let mut out = Map::new();
+        for (k, v) in map {
+            if k == "x-pulse-model-ref" || k == "x-pulse-model-name" {
+                continue;
+            }
+            out.insert(k.clone(), schema_with_model_refs(v, model_names));
+        }
+        Value::Object(out)
+    } else if let Value::Array(items) = schema {
+        Value::Array(items.iter().map(|v| schema_with_model_refs(v, model_names)).collect())
+    } else {
+        schema.clone()
+    }
+}
+
 /// conflict: "skip" | "overwrite" | "duplicate"（匹配键 method + path）。
 pub fn import_data(
     conn: &Connection,
@@ -844,8 +917,7 @@ pub fn import_data(
     if content.trim().is_empty() {
         return Err(PulseError::BadInput("导入内容不能为空".into()));
     }
-    let root: Value = serde_json::from_str(content)
-        .map_err(|e| PulseError::BadInput(format!("导入内容不是合法的 JSON：{e}")))?;
+    let root: Value = parse_doc_value(content)?;
     let conflict = match conflict.trim().to_ascii_lowercase().as_str() {
         "overwrite" => "overwrite",
         "duplicate" => "duplicate",
@@ -1015,7 +1087,8 @@ fn apply_bundle(
                     status_code: ex.status_code,
                     content_type: ex.content_type.clone(),
                     body: ex.body.clone(),
-                    schema_json: String::new(),
+                    schema_json: ex.schema_json.clone(),
+                    common_ref: String::new(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -1118,7 +1191,7 @@ fn parse_postman_request(req: &Value, item_name: &str, item_desc: &str, project_
             }
             let value = value_to_string(h.get("value"));
             let desc = description_text(h.get("description"));
-            spec.headers.push(KV { key, value, description: desc, enabled: true });
+            spec.headers.push(KV { key, value, description: desc, enabled: true, secret: false });
         }
     }
 
@@ -1203,7 +1276,7 @@ fn parse_postman_url(url_val: Option<&Value>) -> (String, Vec<KV>) {
                     }
                     let value = value_to_string(q.get("value"));
                     let desc = description_text(q.get("description"));
-                    params.push(KV { key, value, description: desc, enabled: true });
+                    params.push(KV { key, value, description: desc, enabled: true, secret: false });
                 }
             }
             (ensure_scheme(&base), params)
@@ -1682,6 +1755,20 @@ fn parse_openapi(root: &Value, project_id: &str, now: i64, is_apifox: bool) -> P
     Ok(bundle)
 }
 
+fn openapi_param_type(root: &Value, p: &Value) -> String {
+    let schema_src = p.get("schema").or_else(|| if p.get("type").is_some() { Some(p) } else { None });
+    let resolved: &Value = schema_src.and_then(|s| resolve_ref(root, s)).unwrap_or(p);
+    let t = resolved.get("type").and_then(Value::as_str).unwrap_or("string").trim().to_ascii_lowercase();
+    match t.as_str() {
+        "integer" | "int" | "int32" | "int64" | "long" => "integer".into(),
+        "number" | "float" | "double" => "number".into(),
+        "boolean" | "bool" => "boolean".into(),
+        "array" => "array".into(),
+        "object" => "object".into(),
+        _ => "string".into(),
+    }
+}
+
 fn build_openapi_operation(
     root: &Value,
     path: &str,
@@ -1728,23 +1815,62 @@ fn build_openapi_operation(
 
     let mut params: Vec<KV> = Vec::new();
     let mut headers: Vec<KV> = Vec::new();
+    let mut design_query: Vec<ApiDesignParam> = Vec::new();
+    let mut design_headers: Vec<ApiDesignParam> = Vec::new();
+    let mut design_path: Vec<ApiDesignParam> = Vec::new();
     let mut swagger_form_fields: Vec<BodyField> = Vec::new();
     let mut swagger_body_schema: Option<Value> = None;
     let mut swagger_has_form = false;
+    let mut imported_body_schema: Option<String> = None;
     for (pname, loc, p) in &merged {
+        let param_type = openapi_param_type(root, p);
+        let required = p.get("required").and_then(Value::as_bool).unwrap_or(false);
         match loc.as_str() {
             "query" => {
                 let value = param_example_string(root, p);
                 let desc = p.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-                params.push(KV { key: pname.clone(), value, description: desc, enabled: true });
+                design_query.push(ApiDesignParam {
+                    key: pname.clone(),
+                    param_type,
+                    required,
+                    example: value.clone(),
+                    description: desc.clone(),
+                    enabled: true,
+                });
+                params.push(KV { key: pname.clone(), value, description: desc, enabled: true, secret: false });
             }
             "header" => {
                 let value = param_example_string(root, p);
                 let desc = p.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-                headers.push(KV { key: pname.clone(), value, description: desc, enabled: true });
+                design_headers.push(ApiDesignParam {
+                    key: pname.clone(),
+                    param_type,
+                    required,
+                    example: value.clone(),
+                    description: desc.clone(),
+                    enabled: true,
+                });
+                headers.push(KV { key: pname.clone(), value, description: desc, enabled: true, secret: false });
+            }
+            "path" => {
+                let desc = p.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+                design_path.push(ApiDesignParam {
+                    key: pname.clone(),
+                    param_type,
+                    required: true,
+                    example: param_example_string(root, p),
+                    description: desc,
+                    enabled: true,
+                });
             }
             "body" if is_swagger2 => {
                 swagger_body_schema = p.get("schema").cloned();
+                if let Some(schema) = &swagger_body_schema {
+                    let resolved = resolve_schema_for_import(root, schema, 0, &mut HashSet::new());
+                    if !resolved.is_null() {
+                        imported_body_schema = serde_json::to_string_pretty(&resolved).ok();
+                    }
+                }
             }
             "formdata" if is_swagger2 => {
                 swagger_has_form = true;
@@ -1804,6 +1930,13 @@ fn build_openapi_operation(
                     .cloned();
                 if let Some(key) = json_key {
                     let media = &content[&key];
+                    // 请求体 JSON Schema 一并导入到接口设计字段树（解析 $ref）
+                    if let Some(raw_schema) = media.get("schema") {
+                        let resolved = resolve_schema_for_import(root, raw_schema, 0, &mut HashSet::new());
+                        if !resolved.is_null() {
+                            imported_body_schema = serde_json::to_string_pretty(&resolved).ok();
+                        }
+                    }
                     let example = media_example_value(root, media).unwrap_or_else(|| json!({}));
                     // 识别 Pulse 导出的 GraphQL 形态：{"query": "...", "variables": {...}}
                     let gql = match &example {
@@ -1875,6 +2008,15 @@ fn build_openapi_operation(
     if deprecated {
         spec.status = "deprecated".into();
     }
+    // 接口设计参数结构（类型 / 必填 / 示例 / 说明）与请求体 JSON Schema
+    spec.design_params.query = design_query;
+    spec.design_params.headers = design_headers;
+    spec.design_params.path = design_path;
+    if let Some(schema_text) = imported_body_schema {
+        if !schema_text.trim().is_empty() {
+            spec.design_params.body_schema = schema_text;
+        }
+    }
     spec
 }
 
@@ -1893,8 +2035,9 @@ fn build_openapi_examples(root: &Value, op: &Value) -> Vec<BundleExample> {
         } else {
             None
         };
+        // 导入全部 HTTP 状态码的参考响应（200 成功 + 4xx/5xx 错误响应），而不只取 2xx
         if let Some(c) = code {
-            if (200..=299).contains(&c) {
+            if (100..=599).contains(&c) {
                 codes.push((c, v));
             }
         }
@@ -1905,10 +2048,24 @@ fn build_openapi_examples(root: &Value, op: &Value) -> Vec<BundleExample> {
         let desc = resp.get("description").and_then(Value::as_str).unwrap_or("").trim().to_string();
         let mut body_opt: Option<String> = None;
         let mut content_type = "application/json".to_string();
+        let mut schema_opt: Option<String> = None;
 
+        // 记录响应结构 Schema：Swagger 2 在 response.schema；OpenAPI 3 在 content.<ct>.schema
+        if let Some(schema) = resp.get("schema") {
+            let resolved = resolve_schema_for_import(root, schema, 0, &mut HashSet::new());
+            if !resolved.is_null() {
+                schema_opt = serde_json::to_string_pretty(&resolved).ok();
+            }
+        }
         if let Some(content) = resp.get("content").and_then(Value::as_object) {
             if let Some(key) = pick_json_content_key(content) {
                 let media = &content[&key];
+                if let Some(raw_schema) = media.get("schema") {
+                    let resolved = resolve_schema_for_import(root, raw_schema, 0, &mut HashSet::new());
+                    if !resolved.is_null() {
+                        schema_opt = serde_json::to_string_pretty(&resolved).ok();
+                    }
+                }
                 if let Some(v) = media_example_value(root, media) {
                     body_opt = Some(serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()));
                     content_type = key;
@@ -1936,7 +2093,13 @@ fn build_openapi_examples(root: &Value, op: &Value) -> Vec<BundleExample> {
         }
         if let Some(body) = body_opt {
             let name = if desc.is_empty() { format!("响应 {code}") } else { desc };
-            out.push(BundleExample { name, status_code: code, content_type, body });
+            out.push(BundleExample {
+                name,
+                status_code: code,
+                content_type,
+                body,
+                schema_json: schema_opt.unwrap_or_default(),
+            });
         }
     }
     out
@@ -2002,7 +2165,7 @@ fn parse_yapi(root: &Value, project_id: &str, now: i64) -> PulseResult<ImportBun
                     value_to_string(h.get("example"))
                 };
                 let desc = h.get("desc").and_then(Value::as_str).unwrap_or("").to_string();
-                headers.push(KV { key, value, description: desc, enabled: true });
+                headers.push(KV { key, value, description: desc, enabled: true, secret: false });
             }
 
             let mut params: Vec<KV> = Vec::new();
@@ -2018,7 +2181,7 @@ fn parse_yapi(root: &Value, project_id: &str, now: i64) -> PulseResult<ImportBun
                     q.get("value").map(|v| value_to_string(Some(v))).unwrap_or_default()
                 };
                 let desc = q.get("desc").and_then(Value::as_str).unwrap_or("").to_string();
-                params.push(KV { key, value, description: desc, enabled: true });
+                params.push(KV { key, value, description: desc, enabled: true, secret: false });
             }
 
             let body_type_raw = obj.get("req_body_type").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
@@ -2088,6 +2251,7 @@ fn parse_yapi(root: &Value, project_id: &str, now: i64) -> PulseResult<ImportBun
                     status_code: 200,
                     content_type: content_type.into(),
                     body: res_body,
+                    schema_json: String::new(),
                 });
             }
 
@@ -2153,24 +2317,72 @@ fn load_export_data(conn: &Connection, project_id: &str) -> PulseResult<ExportDa
     Ok(ExportData { project, folders, interfaces, global_vars, data_models, common_responses, examples })
 }
 
-/// format: "openapi" | "postman" | "markdown" | "html"；返回生成的文件内容。
+/// 导出范围：全部 / 指定目录（含子目录）/ 指定接口列表。
+#[derive(Debug, Clone, Default)]
+pub struct ExportScope {
+    pub folder_id: Option<String>,
+    pub interface_ids: Option<Vec<String>>,
+}
+
+/// format: "openapi" | "openapi-yaml" | "postman" | "markdown" | "html"；返回生成的文件内容。
+#[allow(dead_code)]
 pub fn export_data(conn: &Connection, project_id: &str, format: &str) -> PulseResult<String> {
+    export_data_scoped(conn, project_id, format, &ExportScope::default())
+}
+
+/// 带范围过滤的导出：按目录（含子目录）或接口 ID 列表选择性导出。
+pub fn export_data_scoped(
+    conn: &Connection,
+    project_id: &str,
+    format: &str,
+    scope: &ExportScope,
+) -> PulseResult<String> {
     let project_id = project_id.trim();
     if project_id.is_empty() {
         return Err(PulseError::BadInput("项目 ID 不能为空".into()));
     }
     let fmt_raw = format.trim();
     let fmt = fmt_raw.to_ascii_lowercase();
-    if !matches!(fmt.as_str(), "openapi" | "postman" | "markdown" | "html") {
+    if !matches!(fmt.as_str(), "openapi" | "openapi-yaml" | "postman" | "markdown" | "html") {
         return Err(PulseError::BadInput(format!("不支持的导出格式：{fmt_raw}")));
     }
-    let data = load_export_data(conn, project_id)?;
+    let mut data = load_export_data(conn, project_id)?;
+    apply_export_scope(&mut data, scope);
     match fmt.as_str() {
-        "openapi" => export_openapi(&data),
+        "openapi" => export_openapi(&data, false),
+        "openapi-yaml" => export_openapi(&data, true),
         "postman" => export_postman(&data),
         "markdown" => Ok(export_markdown(&data)),
         "html" => Ok(export_html(&data)),
         _ => unreachable!(),
+    }
+}
+
+fn apply_export_scope(data: &mut ExportData, scope: &ExportScope) {
+    if let Some(ids) = &scope.interface_ids {
+        if !ids.is_empty() {
+            let set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+            data.interfaces.retain(|s| set.contains(s.id.as_str()));
+            return;
+        }
+    }
+    if let Some(fid) = scope.folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // 目录过滤包含全部子孙目录
+        let mut keep: HashSet<String> = HashSet::new();
+        keep.insert(fid.to_string());
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for f in &data.folders {
+                if let Some(pid) = &f.parent_id {
+                    if keep.contains(pid) && !keep.contains(&f.id) {
+                        keep.insert(f.id.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        data.interfaces.retain(|s| s.folder_id.as_deref().map(|x| keep.contains(x)).unwrap_or(false));
     }
 }
 
@@ -2226,10 +2438,31 @@ fn example_value_for_content_type(body: &str, content_type: &str) -> Value {
     }
 }
 
-fn build_openapi_request_body(spec: &ApiSpec) -> Option<Value> {
+/// 去掉 Schema 中的 Pulse 内部模型引用注解（用于 components.schemas 的模型本体导出）。
+fn strip_model_annotations(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                if k == "x-pulse-model-ref" || k == "x-pulse-model-name" {
+                    continue;
+                }
+                out.insert(k.clone(), strip_model_annotations(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_model_annotations).collect()),
+        other => other.clone(),
+    }
+}
+
+fn build_openapi_request_body(spec: &ApiSpec, model_names: &HashMap<String, String>) -> Option<Value> {
     match spec.body_type.as_str() {
         "raw" | "json" | "text" => {
-            if spec.body.is_empty() {
+            let design_schema = serde_json::from_str::<Value>(spec.design_params.body_schema.trim())
+                .ok()
+                .filter(|v| v.is_object());
+            if spec.body.is_empty() && design_schema.is_none() {
                 return None;
             }
             let lang = raw_lang_for_spec(spec);
@@ -2241,16 +2474,24 @@ fn build_openapi_request_body(spec: &ApiSpec) -> Option<Value> {
                 _ => "text/plain",
             };
             let example = json_example_from_body(&spec.body, lang);
-            let schema = match &example {
-                Value::Object(_) => json!({"type": "object"}),
-                Value::Array(_) => json!({"type": "array"}),
-                Value::Number(n) if n.is_i64() || n.is_u64() => json!({"type": "integer"}),
-                Value::Number(_) => json!({"type": "number"}),
-                Value::Bool(_) => json!({"type": "boolean"}),
-                _ => json!({"type": "string"}),
+            let schema = match design_schema {
+                Some(s) => schema_with_model_refs(&s, model_names),
+                None => match &example {
+                    Value::Object(_) => json!({"type": "object"}),
+                    Value::Array(_) => json!({"type": "array"}),
+                    Value::Number(n) if n.is_i64() || n.is_u64() => json!({"type": "integer"}),
+                    Value::Number(_) => json!({"type": "number"}),
+                    Value::Bool(_) => json!({"type": "boolean"}),
+                    _ => json!({"type": "string"}),
+                },
             };
+            let mut media = Map::new();
+            media.insert("schema".into(), schema);
+            if !spec.body.is_empty() {
+                media.insert("example".into(), example);
+            }
             let mut content = Map::new();
-            content.insert(ct.to_string(), json!({"schema": schema, "example": example}));
+            content.insert(ct.to_string(), Value::Object(media));
             Some(json!({"content": Value::Object(content)}))
         }
         "urlencoded" | "formData" => {
@@ -2302,7 +2543,42 @@ fn build_openapi_request_body(spec: &ApiSpec) -> Option<Value> {
     }
 }
 
-fn build_openapi_export_operation(data: &ExportData, spec: &ApiSpec) -> Value {
+fn openapi_schema_type(param_type: &str) -> Value {
+    match param_type.trim().to_ascii_lowercase().as_str() {
+        "integer" => json!({"type": "integer"}),
+        "number" => json!({"type": "number"}),
+        "boolean" => json!({"type": "boolean"}),
+        "array" => json!({"type": "array", "items": {"type": "string"}}),
+        "object" => json!({"type": "object"}),
+        _ => json!({"type": "string"}),
+    }
+}
+
+fn model_id_name_map(data: &ExportData) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    for model in &data.data_models {
+        if model.id.trim().is_empty() {
+            continue;
+        }
+        let base = if model.name.trim().is_empty() {
+            "Schema".to_string()
+        } else {
+            model.name.trim().to_string()
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while used.contains(&name) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        used.insert(name.clone());
+        names.insert(model.id.clone(), name);
+    }
+    names
+}
+
+fn build_openapi_export_operation(data: &ExportData, spec: &ApiSpec, model_names: &HashMap<String, String>) -> Value {
     let path = normalize_path(&spec.url);
     let mut op = Map::new();
     let idx = data.interfaces.iter().position(|s| s.id == spec.id).unwrap_or(0);
@@ -2333,74 +2609,196 @@ fn build_openapi_export_operation(data: &ExportData, spec: &ApiSpec) -> Value {
     }
 
     let mut parameters: Vec<Value> = Vec::new();
+    // --- Query 参数（运行参数 + 设计参数合并：优先保留运行值与设计类型/必填/说明） ---
     let mut seen_query: HashSet<String> = HashSet::new();
     for kv in &spec.params {
         let key = kv.key.trim();
         if key.is_empty() || !kv.enabled || !seen_query.insert(key.to_string()) {
             continue;
         }
+        let dp = spec.design_params.query.iter().find(|p| p.key.trim() == key && p.enabled);
         let mut p = Map::new();
         p.insert("name".into(), json!(key));
         p.insert("in".into(), json!("query"));
-        if !kv.description.trim().is_empty() {
-            p.insert("description".into(), json!(kv.description));
+        let desc = if !kv.description.trim().is_empty() {
+            kv.description.trim().to_string()
+        } else {
+            dp.map(|d| d.description.trim().to_string()).unwrap_or_default()
+        };
+        if !desc.is_empty() {
+            p.insert("description".into(), json!(desc));
         }
-        if !kv.value.is_empty() {
-            p.insert("example".into(), json!(kv.value));
+        if dp.map(|d| d.required).unwrap_or(false) {
+            p.insert("required".into(), json!(true));
         }
-        p.insert("schema".into(), json!({"type": "string"}));
+        let example = if !kv.value.trim().is_empty() {
+            kv.value.clone()
+        } else {
+            dp.map(|d| d.example.clone()).unwrap_or_default()
+        };
+        if !example.is_empty() {
+            p.insert("example".into(), json!(example));
+        }
+        p.insert("schema".into(), openapi_schema_type(dp.map(|d| d.param_type.as_str()).unwrap_or("string")));
         parameters.push(Value::Object(p));
     }
+    for dp in &spec.design_params.query {
+        let key = dp.key.trim();
+        if key.is_empty() || !dp.enabled || !seen_query.insert(key.to_string()) {
+            continue;
+        }
+        let mut p = Map::new();
+        p.insert("name".into(), json!(key));
+        p.insert("in".into(), json!("query"));
+        if !dp.description.trim().is_empty() {
+            p.insert("description".into(), json!(dp.description.trim()));
+        }
+        if dp.required {
+            p.insert("required".into(), json!(true));
+        }
+        if !dp.example.trim().is_empty() {
+            p.insert("example".into(), json!(dp.example.trim()));
+        }
+        p.insert("schema".into(), openapi_schema_type(&dp.param_type));
+        parameters.push(Value::Object(p));
+    }
+    // --- 请求头参数（展开为 in: header；跳过 Content-Type/Content-Length 等传输头） ---
+    let mut seen_header: HashSet<String> = HashSet::new();
+    let is_transport_header = |key: &str| {
+        matches!(key.to_ascii_lowercase().as_str(), "content-type" | "content-length" | "host" | "connection")
+    };
+    for kv in &spec.headers {
+        let key = kv.key.trim();
+        if key.is_empty() || !kv.enabled || is_transport_header(key) || !seen_header.insert(key.to_ascii_lowercase()) {
+            continue;
+        }
+        let dp = spec.design_params.headers.iter().find(|p| p.key.trim().eq_ignore_ascii_case(key) && p.enabled);
+        let mut p = Map::new();
+        p.insert("name".into(), json!(key));
+        p.insert("in".into(), json!("header"));
+        let desc = if !kv.description.trim().is_empty() {
+            kv.description.trim().to_string()
+        } else {
+            dp.map(|d| d.description.trim().to_string()).unwrap_or_default()
+        };
+        if !desc.is_empty() {
+            p.insert("description".into(), json!(desc));
+        }
+        if dp.map(|d| d.required).unwrap_or(false) {
+            p.insert("required".into(), json!(true));
+        }
+        let example = if !kv.value.trim().is_empty() {
+            kv.value.clone()
+        } else {
+            dp.map(|d| d.example.clone()).unwrap_or_default()
+        };
+        if !example.is_empty() {
+            p.insert("example".into(), json!(example));
+        }
+        p.insert("schema".into(), openapi_schema_type(dp.map(|d| d.param_type.as_str()).unwrap_or("string")));
+        parameters.push(Value::Object(p));
+    }
+    for dp in &spec.design_params.headers {
+        let key = dp.key.trim();
+        if key.is_empty() || !dp.enabled || is_transport_header(key) || !seen_header.insert(key.to_ascii_lowercase()) {
+            continue;
+        }
+        let mut p = Map::new();
+        p.insert("name".into(), json!(key));
+        p.insert("in".into(), json!("header"));
+        if !dp.description.trim().is_empty() {
+            p.insert("description".into(), json!(dp.description.trim()));
+        }
+        if dp.required {
+            p.insert("required".into(), json!(true));
+        }
+        if !dp.example.trim().is_empty() {
+            p.insert("example".into(), json!(dp.example.trim()));
+        }
+        p.insert("schema".into(), openapi_schema_type(&dp.param_type));
+        parameters.push(Value::Object(p));
+    }
+    // --- Path 参数 ---
     let mut seen_path: HashSet<String> = HashSet::new();
     for caps in PATH_PARAM_RE.captures_iter(&path) {
         let name = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
         if name.is_empty() || !seen_path.insert(name.to_string()) {
             continue;
         }
-        parameters.push(json!({"name": name, "in": "path", "required": true, "schema": {"type": "string"}}));
+        let dp = spec.design_params.path.iter().find(|p| p.key.trim() == name);
+        let mut p = Map::new();
+        p.insert("name".into(), json!(name));
+        p.insert("in".into(), json!("path"));
+        p.insert("required".into(), json!(true));
+        if let Some(d) = dp {
+            if !d.description.trim().is_empty() {
+                p.insert("description".into(), json!(d.description.trim()));
+            }
+            if !d.example.trim().is_empty() {
+                p.insert("example".into(), json!(d.example.trim()));
+            }
+            p.insert("schema".into(), openapi_schema_type(&d.param_type));
+        } else {
+            p.insert("schema".into(), json!({"type": "string"}));
+        }
+        parameters.push(Value::Object(p));
     }
     if !parameters.is_empty() {
         op.insert("parameters".into(), Value::Array(parameters));
     }
 
-    if let Some(rb) = build_openapi_request_body(spec) {
+    if let Some(rb) = build_openapi_request_body(spec, model_names) {
         op.insert("requestBody".into(), rb);
     }
 
+    // --- 响应：导出全部参考响应（按状态码去重）并带 Schema / 示例 ---
     let examples = data.examples.get(&spec.id).map(|v| v.as_slice()).unwrap_or(&[]);
-    let responses: Value = if let Some(first) = examples.first() {
-        let code = if (100..=599).contains(&first.status_code) {
-            first.status_code.to_string()
+    let mut responses = Map::new();
+    for ex in examples {
+        let code = if (100..=599).contains(&ex.status_code) {
+            ex.status_code.to_string()
         } else {
             "200".to_string()
         };
+        if responses.contains_key(&code) {
+            continue;
+        }
         let mut resp = Map::new();
         resp.insert(
             "description".into(),
-            json!(if first.name.trim().is_empty() { "成功响应".to_string() } else { first.name.clone() }),
+            json!(if ex.name.trim().is_empty() { "成功响应".to_string() } else { ex.name.clone() }),
         );
-        if !first.body.is_empty() {
-            let ct = if first.content_type.trim().is_empty() {
+        if !ex.body.is_empty() || !ex.schema_json.trim().is_empty() {
+            let ct = if ex.content_type.trim().is_empty() {
                 "application/json"
             } else {
-                first.content_type.trim()
+                ex.content_type.trim()
             };
-            let example = example_value_for_content_type(&first.body, ct);
-            let mut content = Map::new();
-            content.insert(ct.to_string(), json!({"example": example}));
-            resp.insert("content".into(), Value::Object(content));
+            let mut media = Map::new();
+            if let Ok(schema_val) = serde_json::from_str::<Value>(ex.schema_json.trim()) {
+                if schema_val.is_object() {
+                    media.insert("schema".into(), schema_with_model_refs(&schema_val, model_names));
+                }
+            }
+            if !ex.body.is_empty() {
+                media.insert("example".into(), example_value_for_content_type(&ex.body, ct));
+            }
+            if !media.is_empty() {
+                let mut content = Map::new();
+                content.insert(ct.to_string(), Value::Object(media));
+                resp.insert("content".into(), Value::Object(content));
+            }
         }
-        let mut map = Map::new();
-        map.insert(code, Value::Object(resp));
-        Value::Object(map)
-    } else {
-        json!({"200": {"description": "成功响应"}})
-    };
-    op.insert("responses".into(), responses);
+        responses.insert(code, Value::Object(resp));
+    }
+    if responses.is_empty() {
+        responses.insert("200".into(), json!({"description": "成功响应"}));
+    }
+    op.insert("responses".into(), Value::Object(responses));
     Value::Object(op)
 }
 
-fn export_openapi(data: &ExportData) -> PulseResult<String> {
+fn export_openapi(data: &ExportData, as_yaml: bool) -> PulseResult<String> {
     let base_url = data
         .global_vars
         .iter()
@@ -2409,6 +2807,7 @@ fn export_openapi(data: &ExportData) -> PulseResult<String> {
         .map(|v| v.value.trim().to_string())
         .unwrap_or_else(|| "http://localhost".to_string());
 
+    let model_names = model_id_name_map(data);
     let mut paths = Map::new();
     for spec in &data.interfaces {
         let path = normalize_path(&spec.url);
@@ -2417,7 +2816,7 @@ fn export_openapi(data: &ExportData) -> PulseResult<String> {
             "get" | "post" | "put" | "delete" | "patch" | "head" | "options" | "trace" => method,
             _ => continue,
         };
-        let op = build_openapi_export_operation(data, spec);
+        let op = build_openapi_export_operation(data, spec, &model_names);
         let entry = paths.entry(path).or_insert_with(|| Value::Object(Map::new()));
         if let Some(obj) = entry.as_object_mut() {
             obj.entry(method).or_insert(op);
@@ -2425,7 +2824,7 @@ fn export_openapi(data: &ExportData) -> PulseResult<String> {
     }
 
     let mut root = Map::new();
-    root.insert("openapi".into(), json!("3.0.3"));
+    root.insert("openapi".into(), json!(if as_yaml { "3.1.0" } else { "3.0.3" }));
     root.insert(
         "info".into(),
         json!({
@@ -2450,25 +2849,29 @@ fn export_openapi(data: &ExportData) -> PulseResult<String> {
     let mut schemas = Map::new();
     for model in &data.data_models {
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&model.schema_json) {
-            let base_name = if model.name.trim().is_empty() {
-                "Schema".to_string()
-            } else {
-                model.name.trim().to_string()
-            };
-            let mut name = base_name.clone();
-            let mut n = 2;
-            while schemas.contains_key(&name) {
-                name = format!("{base_name}_{n}");
-                n += 1;
+            let name = model_names.get(&model.id).cloned().unwrap_or_else(|| {
+                if model.name.trim().is_empty() {
+                    "Schema".to_string()
+                } else {
+                    model.name.trim().to_string()
+                }
+            });
+            if name.is_empty() || schemas.contains_key(&name) {
+                continue;
             }
-            schemas.insert(name, Value::Object(obj));
+            schemas.insert(name, strip_model_annotations(&Value::Object(obj)));
         }
     }
     if !schemas.is_empty() {
         root.insert("components".into(), json!({"schemas": Value::Object(schemas)}));
     }
 
-    serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| PulseError::Other(format!("生成 OpenAPI 失败：{e}")))
+    let doc = Value::Object(root);
+    if as_yaml {
+        serde_yaml_ng::to_string(&doc).map_err(|e| PulseError::Other(format!("生成 OpenAPI YAML 失败：{e}")))
+    } else {
+        serde_json::to_string_pretty(&doc).map_err(|e| PulseError::Other(format!("生成 OpenAPI 失败：{e}")))
+    }
 }
 
 // =====================================================================================
@@ -4028,11 +4431,11 @@ mod tests {
         spec.method = "GET".into();
         spec.url = "{{baseUrl}}/users/{id}?from=doc".into();
         spec.params = vec![
-            KV { key: "verbose".into(), value: "true".into(), description: "详细".into(), enabled: true },
-            KV { key: "pipe".into(), value: "a|b".into(), description: "含|竖线\n换行".into(), enabled: true },
-            KV { key: "disabled".into(), value: "no".into(), description: String::new(), enabled: false },
+            KV { key: "verbose".into(), value: "true".into(), description: "详细".into(), enabled: true, secret: false },
+            KV { key: "pipe".into(), value: "a|b".into(), description: "含|竖线\n换行".into(), enabled: true, secret: false },
+            KV { key: "disabled".into(), value: "no".into(), description: String::new(), enabled: false, secret: false },
         ];
-        spec.headers = vec![KV { key: "X-A".into(), value: "1".into(), description: "头".into(), enabled: true }];
+        spec.headers = vec![KV { key: "X-A".into(), value: "1".into(), description: "头".into(), enabled: true, secret: false }];
         spec.description = "获取用户说明\n\n<script>alert('xss')</script>".into();
         spec.status = "deprecated".into();
         spec.tags = vec!["users".into()];
@@ -4294,5 +4697,192 @@ mod tests {
         assert_eq!(query.body_type, "graphql");
         assert_eq!(query.body, "query { me { id } }");
         assert!(query.graphql_variables.contains("\"id\""));
+    }
+
+    #[test]
+    fn openapi_yaml_import_and_fidelity_export() {
+        let conn = setup();
+        let yaml = r##"
+openapi: 3.1.0
+info:
+  title: 订单服务
+  version: 1.0.0
+servers:
+  - url: https://api.example.com
+paths:
+  /orders/{orderId}:
+    get:
+      summary: 查询订单
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+          description: 订单号
+        - name: X-Trace
+          in: header
+          required: false
+          schema: { type: string }
+          example: trace-1
+        - name: verbose
+          in: query
+          required: true
+          schema: { type: boolean }
+          example: "true"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+              example:
+                id: "o-1"
+                status: PAID
+        "404":
+          description: 不存在
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+              example:
+                message: not found
+        "400":
+          description: 参数错误
+          content:
+            application/json:
+              example:
+                message: bad request
+components:
+  schemas:
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+          description: 订单号
+        status:
+          type: string
+          example: PAID
+      required: [id, status]
+"##;
+        let res = import_data(&conn, "p1", "openapi", yaml, "skip", 100).unwrap();
+        assert_eq!(res.imported, 1);
+        let specs = db::list_interfaces(&conn, "p1").unwrap();
+        let spec = &specs[0];
+        assert_eq!(spec.method, "GET");
+        assert_eq!(spec.url, "{{baseUrl}}/orders/{orderId}");
+        assert!(header(&spec.headers, "X-Trace").is_some(), "{:?}", spec.headers);
+        // 设计参数：query 类型/必填、path 描述
+        let q = spec.design_params.query.iter().find(|p| p.key == "verbose").unwrap();
+        assert_eq!(q.param_type, "boolean");
+        assert!(q.required);
+        let pth = spec.design_params.path.iter().find(|p| p.key == "orderId").unwrap();
+        assert!(pth.required);
+        assert_eq!(pth.description, "订单号");
+
+        // 多状态码响应与响应结构 Schema（含 $ref 解析）
+        let examples = docs_c::list_response_examples(&conn, &spec.id).unwrap();
+        assert_eq!(examples.len(), 3, "{:?}", examples.iter().map(|e| e.status_code).collect::<Vec<_>>());
+        let ok = examples.iter().find(|e| e.status_code == 200).unwrap();
+        assert!(ok.schema_json.contains("\"id\"") && ok.schema_json.contains("\"status\""), "{}", ok.schema_json);
+        let err404 = examples.iter().find(|e| e.status_code == 404).unwrap();
+        assert!(err404.schema_json.contains("message"));
+
+        // 导出 OpenAPI 3.0 JSON：请求头参数、多响应与响应 schema 均保留
+        let json_text = export_data(&conn, "p1", "openapi").unwrap();
+        let doc: Value = serde_json::from_str(&json_text).unwrap();
+        let op = &doc["paths"]["/orders/{orderId}"]["get"];
+        let params = op["parameters"].as_array().unwrap();
+        assert!(params.iter().any(|p| p["in"] == "header" && p["name"] == "X-Trace"), "{params:?}");
+        assert!(params.iter().any(|p| p["in"] == "query" && p["name"] == "verbose" && p["required"] == true));
+        assert!(op["responses"]["200"].is_object());
+        assert!(op["responses"]["404"].is_object());
+        assert!(op["responses"]["400"].is_object());
+        assert!(op["responses"]["404"]["content"]["application/json"]["schema"].is_object());
+
+        // 导出 OpenAPI 3.1 YAML，并可再次被导入（往返）
+        let yaml_text = export_data(&conn, "p1", "openapi-yaml").unwrap();
+        assert!(yaml_text.contains("openapi: 3.1.0"), "{yaml_text}");
+        assert!(yaml_text.contains("X-Trace"));
+        let res2 = import_data(&conn, "p2", "openapi", &yaml_text, "skip", 200).unwrap();
+        assert_eq!(res2.imported, 1);
+        let p2_specs = db::list_interfaces(&conn, "p2").unwrap();
+        let s2 = &p2_specs[0];
+        let p2_examples = docs_c::list_response_examples(&conn, &s2.id).unwrap();
+        assert_eq!(p2_examples.len(), 3, "多响应状态码往返保留");
+        assert!(header(&s2.headers, "X-Trace").is_some());
+    }
+
+    #[test]
+    fn export_scope_filters_and_model_refs_become_schema_refs() {
+        let conn = setup();
+        let model = docs_c::save_data_model(
+            &conn,
+            DataModel {
+                id: "m1".into(),
+                project_id: "p1".into(),
+                name: "OrderReq".into(),
+                schema_json: r#"{"type":"object","properties":{"sku":{"type":"string"}}}"#.into(),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        let mut f1 = Folder { id: "f1".into(), project_id: "p1".into(), parent_id: None, name: "订单".into(), sort_order: 0, created_at: 1, updated_at: 1 };
+        db::upsert_folder(&conn, &mut f1).unwrap();
+        let mut f2 = Folder { id: "f2".into(), project_id: "p1".into(), parent_id: Some("f1".into()), name: "子目录".into(), sort_order: 0, created_at: 1, updated_at: 1 };
+        db::upsert_folder(&conn, &mut f2).unwrap();
+        let mut a = new_spec("p1", 1);
+        a.id = "i1".into();
+        a.name = "创建订单".into();
+        a.method = "POST".into();
+        a.url = "{{baseUrl}}/order".into();
+        a.folder_id = Some("f2".into());
+        a.body_type = "raw".into();
+        a.body_raw_lang = "json".into();
+        a.body = r#"{"sku":"x"}"#.into();
+        a.design_params.body_schema = format!(
+            r#"{{"type":"object","x-pulse-model-ref":"{}","x-pulse-model-name":"OrderReq","properties":{{"sku":{{"type":"string"}}}}}}"#,
+            model.id
+        );
+        db::upsert_interface(&conn, &mut a).unwrap();
+        let mut b = new_spec("p1", 1);
+        b.id = "i2".into();
+        b.name = "其他".into();
+        b.method = "GET".into();
+        b.url = "{{baseUrl}}/other".into();
+        db::upsert_interface(&conn, &mut b).unwrap();
+
+        // 目录过滤（含子目录）
+        let scoped = export_data_scoped(
+            &conn,
+            "p1",
+            "openapi",
+            &ExportScope { folder_id: Some("f1".into()), interface_ids: None },
+        )
+        .unwrap();
+        let doc: Value = serde_json::from_str(&scoped).unwrap();
+        assert!(doc["paths"]["/order"].is_object());
+        assert!(doc["paths"]["/other"].is_null());
+        // 模型引用转换为标准 $ref
+        let body_ref = &doc["paths"]["/order"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"];
+        assert_eq!(body_ref, "#/components/schemas/OrderReq");
+        assert!(doc["components"]["schemas"]["OrderReq"]["properties"]["sku"].is_object());
+        assert!(doc["components"]["schemas"]["OrderReq"].get("x-pulse-model-ref").is_none());
+
+        // 接口 ID 过滤
+        let scoped2 = export_data_scoped(
+            &conn,
+            "p1",
+            "openapi",
+            &ExportScope { folder_id: None, interface_ids: Some(vec!["i2".into()]) },
+        )
+        .unwrap();
+        let doc2: Value = serde_json::from_str(&scoped2).unwrap();
+        assert!(doc2["paths"]["/other"].is_object());
+        assert!(doc2["paths"]["/order"].is_null());
     }
 }

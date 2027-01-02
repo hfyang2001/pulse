@@ -3,7 +3,7 @@
   import { app } from "../store.svelte";
   import { api, errorText } from "../api";
   import Icon from "./Icon.svelte";
-  import type { CommonResponse, DataModel } from "../types";
+  import type { CommonResponse, CommonResponseRefItem, DataModel } from "../types";
   import { methodSlug } from "../format";
 
   type Kind = "models" | "responses";
@@ -15,6 +15,10 @@
   let error = $state<string | null>(null);
   let mountIds = $state<string[]>([]);
   let mountBusy = $state(false);
+  /** 当前选中的公共响应被哪些接口参考响应引用 */
+  let refs = $state<CommonResponseRefItem[]>([]);
+  let refsBusy = $state(false);
+  let refsSeq = 0;
 
   // 数据模型草稿
   let mName = $state("");
@@ -55,6 +59,24 @@
     rBody = r.body;
   }
 
+  async function loadRefs(id: string) {
+    const pid = app.activeProjectId;
+    if (!pid || !id) {
+      refs = [];
+      return;
+    }
+    const seq = ++refsSeq;
+    refsBusy = true;
+    try {
+      const list = await api.listCommonResponseRefs(pid, id);
+      if (seq === refsSeq) refs = list ?? [];
+    } catch {
+      if (seq === refsSeq) refs = [];
+    } finally {
+      if (seq === refsSeq) refsBusy = false;
+    }
+  }
+
   function select(id: string) {
     creating = false;
     error = null;
@@ -63,6 +85,8 @@
     if (m) fillModel(m);
     const r = responses.find((x) => x.id === id);
     if (r) fillResponse(r);
+    if (r) void loadRefs(id);
+    else refs = [];
   }
 
   function switchKind(k: Kind) {
@@ -70,6 +94,7 @@
     creating = false;
     error = null;
     selectedId = null;
+    refs = [];
     const first = (k === "models" ? models : responses)[0];
     if (first) select(first.id);
   }
@@ -77,6 +102,7 @@
   function startNew() {
     creating = true;
     selectedId = null;
+    refs = [];
     error = null;
     if (kind === "models") {
       mName = "";
@@ -166,7 +192,8 @@
       creating = false;
       selectedId = saved.id;
       fillResponse(saved);
-      app.toast("公共响应已保存", "ok");
+      await loadRefs(saved.id);
+      app.toast(refs.length > 0 ? `公共响应已保存，已同步 ${refs.length} 个引用它的响应示例` : "公共响应已保存", "ok");
     } catch (e) {
       error = "保存失败：" + errorText(e);
     } finally {
@@ -178,7 +205,7 @@
     mountIds = on ? [...mountIds, id] : mountIds.filter((x) => x !== id);
   }
 
-  /** 把当前公共响应挂载为所选接口的响应示例（每个接口各创建一份）。 */
+  /** 把当前公共响应以「引用方式」挂载为所选接口的响应示例（公共响应修改后自动同步）。 */
   async function mountToInterfaces() {
     const pid = app.activeProjectId;
     if (!pid || !selected || kind !== "responses" || mountBusy || mountIds.length === 0) return;
@@ -196,13 +223,15 @@
           statusCode: cr.statusCode,
           contentType: cr.contentType,
           body: cr.body,
+          commonRef: cr.id,
           createdAt: 0,
           updatedAt: 0,
         });
         ok += 1;
       }
-      app.toast(`已挂载到 ${ok} 个接口`, "ok");
+      app.toast(`已引用挂载到 ${ok} 个接口（公共响应修改后自动同步）`, "ok");
       mountIds = [];
+      void loadRefs(cr.id);
     } catch (e) {
       error = "挂载失败：" + errorText(e);
     } finally {
@@ -222,8 +251,9 @@
         await api.deleteCommonResponse(selected.id);
         await app.loadDocsData();
       }
-      app.toast(kind === "models" ? "数据模型已删除" : "公共响应已删除", "ok");
+      app.toast(kind === "models" ? "数据模型已删除" : "公共响应已删除（引用方保留当前报文为本地快照）", "ok");
       selectedId = null;
+      refs = [];
       const first = (kind === "models" ? app.dataModels : app.commonResponses)[0];
       if (first) select(first.id);
     } catch (e) {
@@ -351,11 +381,29 @@
           <textarea id="mp-resp-body" class="input mono area" bind:value={rBody} spellcheck="false"></textarea>
         </div>
         {#if !creating && selected}
+          {#if refs.length > 0}
+            <div class="mount">
+              <div class="mount-head">
+                <Icon name="link" size={13} />
+                <span>被引用的响应示例</span>
+                <span class="hint">{refsBusy ? "加载中…" : `${refs.length} 个参考响应引用此公共响应，保存后自动同步状态码 / 报文`}</span>
+              </div>
+              <ul class="ref-usage">
+                {#each refs as rf (rf.exampleId)}
+                  <li title={`${rf.interfaceName || rf.interfaceId} · ${rf.exampleName}`}>
+                    <Icon name="doc" size={11} />
+                    <span class="truncate">{rf.interfaceName || rf.interfaceId}</span>
+                    <span class="ru-ex">· {rf.exampleName}</span>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
           <div class="mount">
             <div class="mount-head">
               <Icon name="link" size={13} />
-              <span>挂载到接口</span>
-              <span class="hint">为所选接口各创建一份同内容的响应示例</span>
+              <span>引用挂载到接口</span>
+              <span class="hint">为所选接口创建引用此公共响应的响应示例（公共响应修改后自动同步）</span>
             </div>
             {#if app.interfaces.length === 0}
               <span class="hint">当前项目还没有接口。</span>
@@ -375,7 +423,7 @@
               </div>
               <div class="mount-foot">
                 <button class="btn btn-subtle btn-sm" onclick={mountToInterfaces} disabled={mountBusy || mountIds.length === 0}>
-                  <Icon name="link" size={13} /> {mountBusy ? "挂载中…" : `挂载到 ${mountIds.length} 个接口`}
+                  <Icon name="link" size={13} /> {mountBusy ? "挂载中…" : `引用挂载到 ${mountIds.length} 个接口`}
                 </button>
               </div>
             {/if}
@@ -624,6 +672,35 @@
   .mount-foot {
     display: flex;
     justify-content: flex-end;
+  }
+  .mount-head {
+    flex-wrap: wrap;
+  }
+  .ref-usage {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 120px;
+    overflow-y: auto;
+  }
+  .ref-usage li {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    color: var(--text-dim);
+  }
+  .ref-usage .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ru-ex {
+    flex-shrink: 0;
+    color: var(--text-faint);
   }
   .badge {
     display: inline-flex;

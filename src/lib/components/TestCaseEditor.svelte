@@ -2010,6 +2010,11 @@
   .cat-tag.cat-bound { color: #f59e0b; background: rgba(245, 158, 11, 0.13); }
   .cat-tag.cat-sec { color: #a855f7; background: rgba(168, 85, 247, 0.13); }
   .cat-tag.cat-other { color: var(--text-dim); background: var(--surface-2); }
+  /* 亮色主题：用例分类标签改用深色阶，提升浅底可读性 */
+  :global([data-theme="light"]) .cat-tag.cat-pos { color: #047857; }
+  :global([data-theme="light"]) .cat-tag.cat-neg { color: #b91c1c; }
+  :global([data-theme="light"]) .cat-tag.cat-bound { color: #b45309; }
+  :global([data-theme="light"]) .cat-tag.cat-sec { color: #7e22ce; }
 
   .last-badge {
     font-size: 10.5px;
@@ -2423,6 +2428,8 @@
   .s-redirect { color: #eab308; }
   .s-client { color: #f59e0b; }
   .s-server { color: var(--danger); }
+  :global([data-theme="light"]) .s-redirect { color: #0369a1; }
+  :global([data-theme="light"]) .s-client { color: #b45309; }
   .s-err { color: var(--danger); }
   .s-idle { color: var(--text-dim); }
   .dock-verdict {

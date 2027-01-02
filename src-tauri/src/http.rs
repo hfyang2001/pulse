@@ -94,6 +94,79 @@ fn push_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) -> 
     Ok(())
 }
 
+/// 请求/历史快照中捕获的请求体文本上限（64 KB）；超出部分截断并标记。
+pub const REQUEST_BODY_CAPTURE_LIMIT: usize = 64 * 1024;
+
+/// 实际发送请求体的捕获结果：文本（截断后）、是否截断、原始字节数与是否二进制。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CapturedBody {
+    pub text: String,
+    pub truncated: bool,
+    pub size: usize,
+    pub binary: bool,
+}
+
+/// 捕获请求体用于「实际请求」页签与历史快照：文本按字符边界截断到 64 KB，二进制（非 UTF-8 或含 NUL）只记大小。
+pub fn capture_request_body(body: Option<&[u8]>) -> CapturedBody {
+    let Some(bytes) = body else { return CapturedBody::default() };
+    let size = bytes.len();
+    if size == 0 {
+        return CapturedBody::default();
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return CapturedBody { binary: true, size, ..Default::default() };
+    };
+    if bytes.iter().take(4096).any(|b| *b == 0) {
+        return CapturedBody { binary: true, size, ..Default::default() };
+    }
+    if size <= REQUEST_BODY_CAPTURE_LIMIT {
+        return CapturedBody { text: text.to_string(), size, ..Default::default() };
+    }
+    let mut end = REQUEST_BODY_CAPTURE_LIMIT;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    CapturedBody { text: text[..end].to_string(), truncated: true, size, binary: false }
+}
+
+/// 敏感请求头判定：认证、Cookie、Token、密码、签名等（历史快照中脱敏，避免明文长期落库）。
+pub fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    const KEYS: &[&str] = &[
+        "authorization",
+        "cookie",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api-key",
+        "apikey",
+        "access-key",
+        "signature",
+        "x-sign",
+    ];
+    KEYS.iter().any(|k| lower == *k || lower.contains(k))
+}
+
+/// 把敏感请求头的值脱敏：保留 Bearer/Basic/Digest 方案前缀，其余统一为 `***`。
+pub fn mask_header_value(name: &str, value: &str) -> String {
+    if !is_sensitive_header(name) {
+        return value.to_string();
+    }
+    let trimmed = value.trim();
+    if let Some((scheme, _)) = trimmed.split_once(' ') {
+        if ["bearer", "basic", "digest"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+            return format!("{scheme} ***");
+        }
+    }
+    "***".to_string()
+}
+
+/// 实际发送的请求头 → 历史快照（敏感头脱敏）。
+pub fn masked_headers(headers: &[(String, String)]) -> Vec<KV> {
+    headers.iter().map(|(k, v)| KV::pair(k, &mask_header_value(k, v))).collect()
+}
+
 /// Append cookies from the project cookie store to a built request's Cookie header.
 /// An existing (manual) Cookie header is extended with "; header"; an empty value is replaced.
 pub fn append_cookie_header(built: &mut BuiltRequest, header: Option<&str>) {
@@ -235,6 +308,75 @@ fn resolve_raw_lang(body_type: &str, body_raw_lang: &str) -> &'static str {
         "javascript" | "js" => "javascript",
         "plain" | "text" => "plain",
         _ => "plain",
+    }
+}
+
+/// 移除 JSONC 中的注释（`//` 单行与 `/* */` 块注释），保留字符串字面量与换行。
+/// 供「设置 → 请求 → 支持带注释的 JSON」开启时在格式化与发送前清理。
+pub fn strip_json_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        if c == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    // 行注释：保留换行符，避免把多行 JSON 压成一行
+                    for cc in chars.by_ref() {
+                        if cc == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut prev = '\0';
+                    for cc in chars.by_ref() {
+                        if cc == '\n' {
+                            out.push('\n');
+                        }
+                        if prev == '*' && cc == '/' {
+                            break;
+                        }
+                        prev = cc;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 设置开启「兼容带注释的 JSON」时，发送前自动移除 JSON Raw 请求体中的注释（非 JSON 请求体保持原样）。
+pub fn apply_json_comment_compat(payload: &mut RequestPayload, enabled: bool) {
+    if !enabled || !matches!(payload.body_type.as_str(), "json" | "raw" | "text") {
+        return;
+    }
+    if resolve_raw_lang(&payload.body_type, &payload.body_raw_lang) == "json" {
+        payload.body = strip_json_comments(&payload.body);
     }
 }
 
@@ -390,6 +532,12 @@ pub fn build_request(payload: &RequestPayload, vars: &HashMap<String, String>) -
                 if !token.is_empty() {
                     headers.push(("Authorization".into(), format!("Bearer {token}")));
                 }
+            }
+        }
+        "jwt" => {
+            if !header_present(&headers, "authorization") {
+                let token = crate::auth::build_jwt(&payload.auth, vars, &mut unresolved)?;
+                headers.push(("Authorization".into(), format!("Bearer {token}")));
             }
         }
         "basic" => {
@@ -684,7 +832,7 @@ async fn send_once(client: &Client, built: &BuiltRequest, authorization: Option<
         if name.as_str().eq_ignore_ascii_case("content-type") {
             content_type = v.clone();
         }
-        headers.push(KV { key: name.as_str().to_string(), value: v, description: String::new(), enabled: true });
+        headers.push(KV { key: name.as_str().to_string(), value: v, description: String::new(), enabled: true, secret: false });
     }
 
     let bytes = resp.bytes().await?.to_vec();
@@ -1039,6 +1187,62 @@ mod tests {
         assert_eq!(unresolved, vec!["missing".to_string()]);
         assert!(!out.contains("$uuid"));
         assert!(!out.contains("$timestamp"));
+    }
+
+    #[test]
+    fn capture_request_body_handles_text_truncate_and_binary() {
+        assert_eq!(capture_request_body(None), CapturedBody::default());
+        assert_eq!(capture_request_body(Some(b"")), CapturedBody::default());
+        let short = capture_request_body(Some(br#"{"id":"u-1"}"#));
+        assert_eq!(short.text, r#"{"id":"u-1"}"#);
+        assert!(!short.truncated);
+        assert!(!short.binary);
+        assert_eq!(short.size, 12);
+
+        // 超过 64 KB：按字符边界截断（多字节 UTF-8 不产生乱码），并保留原始大小
+        let big = "汉".repeat(REQUEST_BODY_CAPTURE_LIMIT / 3 + 1); // 每个字 3 字节，约 64 KB + 2 字节
+        let captured = capture_request_body(Some(big.as_bytes()));
+        assert!(captured.truncated);
+        assert!(!captured.binary);
+        assert_eq!(captured.size, big.len());
+        assert!(captured.text.len() <= REQUEST_BODY_CAPTURE_LIMIT);
+        assert!(captured.text.len() >= REQUEST_BODY_CAPTURE_LIMIT - 3);
+        assert!(std::str::from_utf8(captured.text.as_bytes()).is_ok());
+
+        // 非 UTF-8 字节或含 NUL 视为二进制：不回传内容，只记大小
+        let bin = capture_request_body(Some(&[0xff, 0xfe, 0x00, 0x01]));
+        assert!(bin.binary);
+        assert_eq!(bin.text, "");
+        assert_eq!(bin.size, 4);
+        let nul = capture_request_body(Some(b"abc\0def"));
+        assert!(nul.binary);
+        assert_eq!(nul.text, "");
+    }
+
+    #[test]
+    fn sensitive_headers_are_masked_in_snapshots() {
+        for name in ["Authorization", "Proxy-Authorization", "Cookie", "X-Auth-Token", "X-API-Key", "x-signature", "X-Client-Secret", "Password", "ACCESS-TOKEN"] {
+            assert!(is_sensitive_header(name), "{name} should be masked");
+        }
+        for name in ["Content-Type", "Accept", "X-Request-Id", "User-Agent", "X-Tenant-Id"] {
+            assert!(!is_sensitive_header(name), "{name} should stay plain");
+        }
+        assert_eq!(mask_header_value("Authorization", "Bearer abc.def.ghi"), "Bearer ***");
+        assert_eq!(mask_header_value("authorization", "basic dXNlcjpwYXNz"), "basic ***");
+        assert_eq!(mask_header_value("Cookie", "sid=abc; token=xyz"), "***");
+        assert_eq!(mask_header_value("X-API-Key", "secret-key"), "***");
+        assert_eq!(mask_header_value("Content-Type", "application/json"), "application/json");
+
+        let headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), "Bearer tk-123".to_string()),
+            ("Cookie".to_string(), "sid=abc".to_string()),
+        ];
+        let masked = masked_headers(&headers);
+        assert_eq!(masked.len(), 3);
+        assert_eq!(masked[0].value, "application/json");
+        assert_eq!(masked[1].value, "Bearer ***");
+        assert_eq!(masked[2].value, "***");
     }
 
     #[test]
@@ -2101,5 +2305,44 @@ mod tests {
         vars_clean.insert("envBase".to_string(), "http://10.2.2.2:9000".to_string());
         p.base_url_override = "{{envBase}}/v2".to_string();
         assert_eq!(build_request(&p, &vars_clean).unwrap().url, "http://10.2.2.2:9000/v2/api/rel");
+    }
+
+    #[test]
+    fn strip_json_comments_preserves_strings_and_newlines() {
+        let src = "{\n  // 单行注释\n  \"url\": \"https://example.com/a//b\", /* 块注释 */\n  \"escaped\": \"a\\\"//not-comment\",\n  \"n\": 1 // 行尾注释\n}";
+        let out = strip_json_comments(src);
+        assert!(out.contains("\"url\": \"https://example.com/a//b\""));
+        assert!(out.contains("\"escaped\": \"a\\\"//not-comment\""));
+        assert!(!out.contains("单行注释"));
+        assert!(!out.contains("块注释"));
+        assert!(!out.contains("行尾注释"));
+        assert_eq!(out.matches('\n').count(), src.matches('\n').count(), "换行结构应保留");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["n"], 1);
+    }
+
+    #[test]
+    fn json_comment_setting_only_strips_json_raw_when_enabled() {
+        let mut p = body_payload("json");
+        p.body = "{\n // c\n \"a\": 1\n}".into();
+        apply_json_comment_compat(&mut p, false);
+        assert!(p.body.contains("// c"));
+        apply_json_comment_compat(&mut p, true);
+        assert!(!p.body.contains("// c"));
+        assert!(serde_json::from_str::<serde_json::Value>(&p.body).is_ok());
+
+        // 非 JSON 请求体不处理
+        let mut xml = body_payload("raw");
+        xml.body_raw_lang = "xml".into();
+        xml.body = "<a>//keep</a>".into();
+        apply_json_comment_compat(&mut xml, true);
+        assert_eq!(xml.body, "<a>//keep</a>");
+
+        // raw + json 子格式生效
+        let mut raw = body_payload("raw");
+        raw.body_raw_lang = "json".into();
+        raw.body = "{ /* x */ \"k\": \"v\" }".into();
+        apply_json_comment_compat(&mut raw, true);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw.body).unwrap()["k"], "v");
     }
 }

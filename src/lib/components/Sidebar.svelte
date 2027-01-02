@@ -173,6 +173,7 @@
         },
       },
       { label: "移动到", icon: "folder", group: "edit", children: targets },
+      { label: "目录鉴权与脚本…", icon: "sliders", group: "edit", action: () => app.openFolderConfig(f) },
       {
         label: "删除目录",
         icon: "trash",
@@ -1090,6 +1091,9 @@
     color: #8b5cf6;
     font-size: var(--text-xs);
     cursor: pointer;
+  }
+  :global([data-theme="light"]) .dm-row {
+    color: #6d28d9;
   }
   .dm-row:hover { background: var(--hover); }
   .dm-row.active { background: rgba(139, 92, 246, 0.13); }

@@ -1,6 +1,7 @@
 // JSON Schema 字段树（可视化数据结构编辑）纯函数工具：字段树 ↔ JSON Schema、示例 JSON 反推 Schema（纯 TS，Node 可直接单测）
 
 import { parseLenientJson } from "./jsonFix";
+import { hasMockTokens } from "./mockData";
 
 export type SchemaType = "string" | "integer" | "number" | "boolean" | "object" | "array";
 export type PlainType = Exclude<SchemaType, "array">;
@@ -456,6 +457,8 @@ function applyRemainingAfterReplace(root: JsonObj, path: string[], patch: FieldP
 
 function convertExample(raw: string, type: SchemaType): unknown {
   const v = raw.trim();
+  // 含 {{$uuid}} 等动态变量时保留原始 token 文本，生成示例 / 发送请求时再按字段类型解析
+  if (hasMockTokens(raw)) return raw;
   if (type === "integer") {
     const n = Number(v);
     return Number.isFinite(n) ? Math.round(n) : 1;

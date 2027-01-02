@@ -287,10 +287,10 @@
     color: var(--danger);
   }
   :global([data-theme="light"]) .stat.ok .stat-v {
-    color: #059669;
+    color: #047857;
   }
   :global([data-theme="light"]) .stat.bad .stat-v {
-    color: #e11d48;
+    color: #be123c;
   }
   .run-err {
     display: flex;

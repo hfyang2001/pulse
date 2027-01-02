@@ -4,6 +4,8 @@ export interface KV {
   enabled: boolean;
   /** 可选描述（Params / Headers 表格） */
   description?: string;
+  /** 敏感值标记（环境变量 / 公共参数）：默认掩码显示，导出时可选剔除 */
+  secret?: boolean;
 }
 
 export interface BodyField {
@@ -58,6 +60,47 @@ export interface AuthConfig {
   hmacHeader: string;
   hmacHeaderValue: string;
   hmacEncoding: "hex" | "base64" | string;
+  /** JWT 自动签发（HS256 / HS384 / HS512） */
+  jwtAlgorithm?: string;
+  jwtSecret?: string;
+  /** 额外声明（JSON 对象文本） */
+  jwtClaims?: string;
+  /** 过期秒数，<=0 不写入 exp */
+  jwtExpSeconds?: number;
+}
+
+/** SSE / WebSocket 实时连接请求（P1-2）。 */
+export interface RealtimeRequest {
+  connectionId: string;
+  protocol: "sse" | "ws" | string;
+  method: string;
+  url: string;
+  headers: KV[];
+  body: string;
+  projectId?: string | null;
+  envId?: string | null;
+}
+
+/** 实时连接事件（后端通过 pulse://sse-event / pulse://ws-event 推送）。 */
+export interface RealtimeEvent {
+  connectionId: string;
+  /** open | message | error | closed */
+  kind: string;
+  event: string;
+  data: string;
+  binary: boolean;
+  status: number | null;
+  message: string;
+  ts: number;
+}
+
+/** 目录级鉴权与脚本继承配置（P1-3）。 */
+export interface FolderConfig {
+  folderId: string;
+  auth: AuthConfig | null;
+  preScript: string;
+  postScript: string;
+  updatedAt: number;
 }
 
 export interface Project {
@@ -226,6 +269,13 @@ export interface ResponsePayload {
   finalUrl: string;
   requestHeaders: KV[];
   unresolved: string[];
+  /** 实际发出的请求地址（初始地址，未跟随重定向；动态变量已解析为本次的值） */
+  requestUrl: string;
+  /** 实际发出的请求体文本（动态变量已解析；超过 64 KB 截断；二进制体为空） */
+  requestBody: string;
+  requestBodyTruncated: boolean;
+  requestBodySize: number;
+  requestBodyBinary: boolean;
   cookiesSaved: number;
   /** 小型二进制响应体的标准 base64（仅 !isText 且大小在上限内时返回） */
   bodyB64: string | null;
@@ -254,6 +304,8 @@ export interface AppSettings {
   followRedirects: boolean;
   sslVerify: boolean;
   nodePath?: string;
+  /** 兼容带注释的 JSON（JSONC）：开启后 JSON 请求体可写单行 // 与块注释，发送前自动移除 */
+  jsonComments: boolean;
 }
 
 /** Node.js 运行环境检测结果（脚本库/前后置脚本需要，纯接口调试与断言不依赖） */
@@ -314,6 +366,60 @@ export interface HistoryItem {
   error: string | null;
   createdAt: number;
   request: HistoryRequest;
+  /** 本次实际发出的请求快照（动态变量已解析、敏感请求头已脱敏）；旧记录为 null */
+  resolved: ResolvedRequestSnapshot | null;
+}
+
+/** 历史记录里保存的「本次实际发送」快照（动态变量已解析为发送瞬间的真实值）。 */
+export interface ResolvedRequestSnapshot {
+  /** 实际发出的请求地址（初始地址） */
+  url: string;
+  /** 跟随重定向后的最终地址（未重定向时与 url 相同） */
+  finalUrl: string;
+  /** 实际发送的请求头（Authorization / Cookie / Token 等敏感头已脱敏为 ***） */
+  headers: KV[];
+  /** 实际发送的请求体文本（超 64 KB 截断；二进制请求体为空） */
+  body: string;
+  bodyTruncated: boolean;
+  bodySize: number;
+  bodyBinary: boolean;
+}
+
+/** 历史服务端筛选条件（P1-5）。 */
+export interface HistoryQuery {
+  projectId?: string | null;
+  keyword?: string;
+  method?: string;
+  statusMin?: number | null;
+  statusMax?: number | null;
+  errorOnly?: boolean;
+  from?: number | null;
+  to?: number | null;
+  offset?: number;
+  limit?: number;
+}
+
+export interface HistoryPage {
+  items: HistoryItem[];
+  total: number;
+}
+
+/** 收藏项：接口 / 用例 / 请求快照，按分组管理（P1-5）。 */
+export interface Favorite {
+  id: string;
+  projectId: string;
+  /** interface | case | request */
+  kind: string;
+  refId: string;
+  name: string;
+  groupName: string;
+  method: string;
+  url: string;
+  /** kind=request 时的请求快照 JSON（{ name, request, baseUrlOverride }） */
+  payloadJson: string;
+  note: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface JsonNode {
@@ -373,6 +479,8 @@ export interface Variable {
   value: string;
   description: string;
   enabled: boolean;
+  /** 敏感变量：界面默认掩码、导出时可剔除 */
+  secret?: boolean;
   sortOrder: number;
   createdAt: number;
   updatedAt: number;
@@ -429,8 +537,36 @@ export interface ResponseExample {
   body: string;
   /** 参考响应的数据结构（JSON Schema 文本） */
   schemaJson?: string;
+  /** 引用的公共响应 ID（非空时状态码 / Content-Type / 报文随公共响应自动同步） */
+  commonRef?: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface CommonResponseRefItem {
+  exampleId: string;
+  interfaceId: string;
+  interfaceName: string;
+  exampleName: string;
+}
+
+export interface InterfaceChangeField {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export interface InterfaceChange {
+  id: string;
+  projectId: string;
+  interfaceId: string;
+  interfaceName: string;
+  /** create | update | delete */
+  action: string;
+  summary: string;
+  fields: InterfaceChangeField[];
+  createdAt: number;
 }
 
 export interface ExtSettings {
@@ -453,6 +589,28 @@ export interface DataInfo {
   blobSize: number;
   backupExists: boolean;
   dataDir: string;
+}
+
+/** 可恢复的备份条目（P0-2）。 */
+export interface BackupEntry {
+  name: string;
+  path: string;
+  size: number;
+  modifiedAt: number;
+  /** upgrade | auto | before-restore | other */
+  kind: string;
+}
+
+/** 全量数据迁移包清单（P0-2）。 */
+export interface FullBackupManifest {
+  format: string;
+  version: number;
+  createdAt: number;
+  appVersion: string;
+  includesHistory: boolean;
+  dbSize: number;
+  blobFiles: number;
+  selftestImages: number;
 }
 
 export interface ParsedCurl {
@@ -687,6 +845,24 @@ export interface RunProgressEvent {
   item: RunItemDetail;
 }
 
+/** Mock 响应数据生成规则（P2-1）：固定值 / 枚举 / 自增序列 / 随机数 / Faker / 当前时间 / UUID / 模板。 */
+export interface GenRule {
+  /** JSON 路径：data.orderId / data.items[*].sku / $.status */
+  path: string;
+  /** fixed | enum | sequence | randomInt | randomFloat | faker | now | uuid | template */
+  mode: string;
+  value: string;
+  values: string[];
+  start: number;
+  step: number;
+  prefix: string;
+  format: string;
+  min: number;
+  max: number;
+  digits: number;
+  enabled: boolean;
+}
+
 export interface MockRule {
   id: string;
   projectId: string;
@@ -699,12 +875,18 @@ export interface MockRule {
   matchHeaders: KV[];
   statusCode: number;
   headers: KV[];
+  /** 静态模板 / JSON 字段结构骨架 */
   body: string;
   delayMs: number;
   enabled: boolean;
   sortOrder: number;
   createdAt: number;
   updatedAt: number;
+  /** 响应生成模式：static | smart | script */
+  genMode?: string;
+  genRules?: GenRule[];
+  /** genMode=script 时的 JS 脚本（可 return 字符串/对象，可用 request / faker() / seq()） */
+  script?: string;
 }
 
 export interface MockServerStatus {
@@ -751,6 +933,18 @@ export interface ScenarioStep {
   refId: string;
   name: string;
   enabled: boolean;
+  /** 执行条件（空=总是执行）：支持变量名/{{var}}、== != > < >= <= contains、&& || ! */
+  condition?: string;
+  /** 重复次数（0/1=单次；2..=100=循环） */
+  loopCount?: number;
+  /** ForEach 数据表达式：JSON 数组或 {{变量}}（变量值为 JSON 数组） */
+  forEach?: string;
+  /** ForEach 当前项变量名（默认 item） */
+  itemVar?: string;
+  /** ForEach / 循环下标变量名（默认 index） */
+  indexVar?: string;
+  /** 步骤级绑定用例变体 ID（kind=case 时生效） */
+  variantId?: string;
 }
 
 /** 测试场景：顺序执行多个步骤，临时变量（提取 / 脚本 pm.variables.set）在步骤间传递。 */
@@ -938,4 +1132,19 @@ export interface GitRepoInfo {
   branch: string;
   commitSha: string;
   dirtyCount: number;
+}
+
+/** 整套测试计划（执行报告）一键导入自测报告的结果 */
+export interface RunImportResult {
+  reportId: string;
+  created: SelfTestItem[];
+  skippedExisting: number;
+}
+
+/** HTML / Markdown 回填导入结果 */
+export interface SelfTestImportResult {
+  report: SelfTestReport;
+  items: SelfTestItem[];
+  imagesRestored: number;
+  missingBindings: number;
 }

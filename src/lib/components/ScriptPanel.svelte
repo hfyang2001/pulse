@@ -217,7 +217,7 @@ console.log("登录成功，token 已保存到当前环境");`;
       <div class="sp-block-head">
         <span class="sp-step"><Icon name="send" size={12} /></span>
         <h4>前置脚本</h4>
-        <span class="hint">发送前执行：可修改请求头 / Body / URL、生成签名（需本机 Node.js）</span>
+        <span class="hint">发送前执行：可修改请求头 / Body / URL、生成签名（内置 JS 引擎，无需安装 Node.js，支持 crypto / Buffer / {"{{变量}}"}）</span>
         <button type="button" class={["btn btn-ghost btn-sm tpl-btn", { active: pickerStage === "pre" }]} onclick={() => togglePicker("pre")}>
           <Icon name="wand" size={12} /> 内置模板
         </button>
@@ -266,7 +266,7 @@ console.log("登录成功，token 已保存到当前环境");`;
     <section class="sp-doc card">
       <div class="sp-doc-head">
         <div class="sp-doc-title"><Icon name="doc" size={13} /><h4>API 说明</h4></div>
-        <span class="hint">脚本在本机 Node.js 沙箱执行，单次超时 8 秒；脚本抛错会将本次请求标记为失败</span>
+        <span class="hint">脚本在本机沙箱执行（单次超时 8 秒，可读写本机文件/网络）；请只运行可信来源的脚本，脚本抛错会标记本次请求失败</span>
       </div>
 
       <div class="sp-group">

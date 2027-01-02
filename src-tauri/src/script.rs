@@ -101,6 +101,20 @@ pub fn get_scripts(conn: &Connection, interface_id: &str) -> PulseResult<Interfa
     })
 }
 
+/// 接口最终生效的前后置脚本：项目公共脚本库 → 目录继承脚本（根 → 当前目录）→ 接口自身脚本。
+pub fn effective_scripts(conn: &Connection, interface_id: &str) -> PulseResult<(String, String)> {
+    let spec = crate::db::get_interface(conn, interface_id)?;
+    let own = get_scripts(conn, interface_id)?;
+    let common = crate::testing::common_scripts_source(conn, &spec.project_id).unwrap_or_default();
+    let (folder_pre, folder_post) = crate::folder_cfg::folder_scripts(conn, spec.folder_id.as_deref());
+    let pre_user = crate::runner::compose_script_source(&folder_pre, &own.pre_script);
+    let post_user = crate::runner::compose_script_source(&folder_post, &own.post_script);
+    Ok((
+        crate::runner::compose_script_source(&common, &pre_user),
+        crate::runner::compose_script_source(&common, &post_user),
+    ))
+}
+
 pub fn save_scripts(conn: &Connection, mut scripts: InterfaceScripts, now: i64) -> PulseResult<InterfaceScripts> {
     let interface_id = scripts.interface_id.trim().to_string();
     if interface_id.is_empty() {
@@ -183,6 +197,17 @@ pub struct NodeStatus {
 
 pub async fn detect_node_status(configured_path: &str) -> NodeStatus {
     let configured = configured_path.trim().to_string();
+    // P0-1：默认使用内置 QuickJS 引擎，脚本不再依赖本机 Node.js
+    if engine_uses_embedded() {
+        return NodeStatus {
+            available: true,
+            version: "QuickJS（内置）".into(),
+            resolved: "embedded".into(),
+            configured_path: configured,
+            source: "embedded".into(),
+            message: "脚本使用内置 JS 引擎（QuickJS）运行，无需安装 Node.js".into(),
+        };
+    }
     let resolved = node_program();
     let source = if !configured.is_empty() {
         "custom".to_string()
@@ -564,7 +589,7 @@ pub fn apply_request_mutations(outcome: &ScriptOutcome, target: &mut crate::mode
                     .find(|old| old.key.trim().eq_ignore_ascii_case(kv.key.trim()))
                     .map(|old| old.description.clone())
                     .unwrap_or_default();
-                KV { key: kv.key.trim().to_string(), value: kv.value.clone(), description: desc, enabled: true }
+                KV { key: kv.key.trim().to_string(), value: kv.value.clone(), description: desc, enabled: true, secret: false }
             })
             .collect();
         target.headers = next;
@@ -1123,11 +1148,28 @@ async fn execute_script_pool(payload: &serde_json::Value) -> PulseResult<ScriptO
     }
 }
 
+/// 脚本引擎选择：默认内置 QuickJS；设置环境变量 `PULSE_SCRIPT_ENGINE=node` 时切回本机 Node worker 池。
+pub fn engine_uses_embedded() -> bool {
+    match std::env::var("PULSE_SCRIPT_ENGINE") {
+        Ok(v) => !v.trim().eq_ignore_ascii_case("node"),
+        Err(_) => true,
+    }
+}
+
 pub async fn execute_script(source: &str, ctx: &ScriptContext) -> PulseResult<ScriptOutcome> {
     if source.trim().is_empty() {
         return Ok(ScriptOutcome::default());
     }
     let payload = build_payload(source, ctx);
+    if engine_uses_embedded() {
+        let input = payload.clone();
+        let text = tokio::task::spawn_blocking(move || crate::js_engine::run(&input))
+            .await
+            .map_err(|e| PulseError::Other(format!("脚本执行线程异常：{e}")))??;
+        let parsed: ScriptOutput = serde_json::from_str(&text)
+            .map_err(|e| PulseError::Other(format!("脚本结果解析失败：{e}")))?;
+        return outcome_from_parsed(parsed);
+    }
     execute_script_pool(&payload).await
 }
 

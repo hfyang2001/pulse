@@ -1,14 +1,16 @@
 <script lang="ts">
-  import { save } from "@tauri-apps/plugin-dialog";
+  import { open, save } from "@tauri-apps/plugin-dialog";
   import { app } from "../store.svelte";
   import { api, errorText } from "../api";
   import { fmtBytes } from "../format";
-  import type { DataInfo, ExtSettings } from "../types";
+  import type { BackupEntry, DataInfo, ExtSettings } from "../types";
   import Modal from "./Modal.svelte";
   import Icon from "./Icon.svelte";
   import Select, { type SelectOption } from "./Select.svelte";
 
-  type STab = "request" | "network" | "data" | "perf";
+  import ShortcutSettings from "./ShortcutSettings.svelte";
+
+  type STab = "request" | "network" | "data" | "perf" | "shortcuts";
 
   interface Props {
     /** 作为「设置」模块页内联渲染。 */
@@ -27,6 +29,7 @@
   let timeout = $state<string | number>(app.settings.requestTimeoutMs);
   let follow = $state(app.settings.followRedirects);
   let ssl = $state(app.settings.sslVerify);
+  let jsonComments = $state(app.settings.jsonComments ?? false);
   let busy = $state(false);
 
   const parsed = $derived.by(() => {
@@ -41,7 +44,7 @@
     e?.preventDefault();
     if (busy || !Number.isFinite(parsed)) return;
     busy = true;
-    await app.saveSettings({ requestTimeoutMs: parsed, followRedirects: follow, sslVerify: ssl });
+    await app.saveSettings({ requestTimeoutMs: parsed, followRedirects: follow, sslVerify: ssl, jsonComments });
     busy = false;
   }
 
@@ -206,7 +209,7 @@
     try {
       const picked = await save({
         defaultPath: "pulse-backup.db",
-        filters: [{ name: "SQLite 数据库", extensions: ["db"] }],
+        filters: [{ name: "SQLite 数据库", extensions: ["db", "bak"] }],
       });
       if (!picked) return;
       backupBusy = true;
@@ -220,6 +223,113 @@
       app.toast("备份数据库失败：" + errorText(e), "err");
     }
   }
+
+  // ---------- P0-2：备份恢复 / 全量迁移包 ----------
+  let backups = $state<BackupEntry[]>([]);
+  let backupsLoading = $state(false);
+  let pendingRestore = $state<string | null>(null);
+  let restoreBusy = $state(false);
+  let includeHistory = $state(true);
+  let fullBusy = $state(false);
+  let pendingImportDir = $state<string | null>(null);
+
+  const BACKUP_KIND_LABEL: Record<string, string> = {
+    upgrade: "升级前备份",
+    auto: "启动自动备份",
+    "before-restore": "恢复前保护备份",
+    other: "备份文件",
+  };
+
+  function fmtBackupTime(ts: number): string {
+    if (!ts) return "-";
+    const d = new Date(ts);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  async function loadBackups() {
+    backupsLoading = true;
+    try {
+      backups = await api.listBackups();
+    } catch (e) {
+      app.toast("读取备份列表失败：" + errorText(e), "err");
+    } finally {
+      backupsLoading = false;
+    }
+  }
+
+  async function doRestore(path: string) {
+    if (restoreBusy) return;
+    if (pendingRestore !== path) {
+      pendingRestore = path;
+      return;
+    }
+    restoreBusy = true;
+    pendingRestore = null;
+    try {
+      await api.restoreDatabase(path);
+      app.toast("恢复成功，正在重启应用…", "ok");
+      await api.relaunchApp().catch(() => {});
+    } catch (e) {
+      app.toast("恢复备份失败：" + errorText(e), "err");
+      restoreBusy = false;
+    }
+  }
+
+  async function pickBackupFile() {
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "Pulse 备份", extensions: ["bak", "db"] }],
+      });
+      const path = Array.isArray(picked) ? picked[0] : picked;
+      if (path) await doRestore(String(path));
+    } catch (e) {
+      app.toast("选择备份文件失败：" + errorText(e), "err");
+    }
+  }
+
+  async function exportFullBackupNow() {
+    if (fullBusy) return;
+    try {
+      const picked = await open({ directory: true, multiple: false, title: "选择全量数据包导出目录（建议新建空文件夹）" });
+      const dir = Array.isArray(picked) ? picked[0] : picked;
+      if (!dir) return;
+      fullBusy = true;
+      const manifest = await api.exportFullBackup(String(dir), includeHistory);
+      fullBusy = false;
+      app.toast(`全量数据包已导出（${fmtBytes(manifest.dbSize)}，Blob ${manifest.blobFiles} 个）`, "ok");
+    } catch (e) {
+      fullBusy = false;
+      app.toast("导出全量数据包失败：" + errorText(e), "err");
+    }
+  }
+
+  async function importFullBackupNow() {
+    if (fullBusy) return;
+    try {
+      const picked = await open({ directory: true, multiple: false, title: "选择全量数据包目录（包含 pulse-backup.json）" });
+      const dir = Array.isArray(picked) ? picked[0] : picked;
+      if (!dir) return;
+      if (pendingImportDir !== String(dir)) {
+        pendingImportDir = String(dir);
+        app.toast("再次点击「确认导入并重启」以覆盖本机数据（当前库会自动保留备份）", "ok");
+        return;
+      }
+      fullBusy = true;
+      pendingImportDir = null;
+      await api.importFullBackup(String(dir));
+      app.toast("导入成功，正在重启应用…", "ok");
+      await api.relaunchApp().catch(() => {});
+    } catch (e) {
+      fullBusy = false;
+      app.toast("导入全量数据包失败：" + errorText(e), "err");
+    }
+  }
+
+  $effect(() => {
+    if (tab === "data") void loadBackups();
+  });
 </script>
 
 <Modal title="设置中心" width={600} onclose={close} {inline}>
@@ -241,6 +351,15 @@
       onclick={() => { tab = "perf"; void loadBgLowMem(); }}
     >
       <Icon name="layers" size={14} /> 内存
+    </button>
+    <button
+      class={["tab", { active: tab === "shortcuts" }]}
+      role="tab"
+      aria-selected={tab === "shortcuts"}
+      data-testid="settings-tab-shortcuts"
+      onclick={() => (tab = "shortcuts")}
+    >
+      <Icon name="zap" size={14} /> 快捷键
     </button>
   </div>
 
@@ -285,6 +404,17 @@
         </label>
       </div>
 
+      <div class="group" data-testid="json-comments-settings-group">
+        <div class="section-title"><Icon name="braces" size={13} /> JSON 请求体</div>
+        <label class="check">
+          <input type="checkbox" bind:checked={jsonComments} data-testid="json-comments-toggle" />
+          <span>
+            <b>支持带注释的 JSON</b>
+            <em>开启后 JSON 请求体可写 <code>//</code> 单行与 <code>/* */</code> 块注释；格式化时自动忽略注释，发送请求时自动移除注释（与 Apifox「兼容带注释的 JSON」一致）</em>
+          </span>
+        </label>
+      </div>
+
       {#if !Number.isFinite(parsed)}
         <div class="err" role="alert"><Icon name="warning" size={14} /> <span>请输入 0–600000 之间的整数毫秒数</span></div>
       {/if}
@@ -317,11 +447,11 @@
               id="gs-proxy-url"
               class="input mono"
               bind:value={proxyUrl}
-              placeholder="http://127.0.0.1:7890"
+              placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080（可带 user:pass@）"
               spellcheck="false"
               autocomplete="off"
             />
-            <p class="hint">支持 <code>http://user:pass@host:port</code> 形式的认证代理。</p>
+            <p class="hint">支持 <code>http://</code> / <code>https://</code> / <code>socks5://</code> / <code>socks5h://</code>；可写成 <code>socks5://user:pass@host:port</code> 携带代理认证。</p>
           </div>
 
           <div class="field">
@@ -334,7 +464,7 @@
               spellcheck="false"
               autocomplete="off"
             />
-            <p class="hint">逗号分隔的主机名 / 后缀，匹配的请求不走代理。</p>
+            <p class="hint">主机名 / 后缀列表，支持逗号、中文逗号或换行分隔（保存时统一规范化）；匹配的请求不走代理。</p>
           </div>
         {/if}
 
@@ -405,7 +535,7 @@
     <form class="form" onsubmit={(e) => { e.preventDefault(); void saveDataSettings(); }}>
       <div class="note-card">
         <Icon name="info" size={14} />
-        <span>数据设置写入本地 settings 表；当前版本仅支持手动 / 自动备份数据库，暂不提供数据目录迁移与从备份恢复。</span>
+        <span>恢复备份或导入全量数据包前，当前数据库会自动另存为 <code>pulse.db.before-restore.bak</code>，确认无误后再继续；恢复与导入完成后应用会自动重启。</span>
       </div>
 
       <div class="group">
@@ -477,6 +607,62 @@
           <span class="hint">选择保存位置后将当前数据库完整备份为一个 .db 文件。</span>
         </div>
       </div>
+
+      <div class="group">
+        <div class="section-head">
+          <div class="section-title"><Icon name="history" size={13} /> 恢复备份</div>
+          <span style="flex: 1"></span>
+          <button type="button" class="btn btn-ghost btn-sm" onclick={() => void loadBackups()} disabled={backupsLoading}>
+            <Icon name="refresh" size={13} /> {backupsLoading ? "读取中…" : "刷新列表"}
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick={() => void pickBackupFile()} disabled={restoreBusy}>
+            <Icon name="upload" size={13} /> 选择备份文件…
+          </button>
+        </div>
+        {#if backups.length === 0}
+          <p class="hint">数据目录下暂无自动备份。开启「自动备份」后每次启动都会生成 <code>pulse.db.auto.bak</code>，也可以手动备份后再从这里恢复。</p>
+        {:else}
+          <div class="backup-list">
+            {#each backups as b (b.path)}
+              <div class="backup-item">
+                <div class="backup-meta">
+                  <div class="backup-name">
+                    <b>{BACKUP_KIND_LABEL[b.kind] ?? "备份文件"}</b>
+                    <span class="mono">{b.name}</span>
+                  </div>
+                  <div class="backup-sub">{fmtBackupTime(b.modifiedAt)} · {fmtBytes(b.size)}</div>
+                </div>
+                <button
+                  type="button"
+                  class={["btn", "btn-sm", { "btn-danger": pendingRestore === b.path }]}
+                  onclick={() => void doRestore(b.path)}
+                  disabled={restoreBusy}
+                >
+                  {pendingRestore === b.path ? "确认恢复并重启？" : "恢复…"}
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+        <p class="hint">恢复会用所选备份替换当前数据库并重启应用；当前库会先自动备份为 <code>pulse.db.before-restore.bak</code>。</p>
+      </div>
+
+      <div class="group">
+        <div class="section-title"><Icon name="box" size={13} /> 全量迁移包（换机 / 内网拷贝）</div>
+        <label class="check">
+          <input type="checkbox" bind:checked={includeHistory} />
+          <span><b>包含请求历史</b><em>不勾选则导出副本中清空历史以减小体积，源数据不受影响</em></span>
+        </label>
+        <div class="backup-row">
+          <button type="button" class="btn" onclick={() => void exportFullBackupNow()} disabled={fullBusy}>
+            <Icon name="download" size={13} /> {fullBusy ? "处理中…" : "导出全量数据包到文件夹…"}
+          </button>
+          <button type="button" class="btn" onclick={() => void importFullBackupNow()} disabled={fullBusy}>
+            <Icon name="upload" size={13} /> {pendingImportDir ? "确认导入并重启" : "从全量数据包导入…"}
+          </button>
+        </div>
+        <p class="hint">数据包目录包含 <code>pulse.db</code>、<code>blobs/</code>、<code>selftest-images/</code> 与清单 <code>pulse-backup.json</code>；导入会覆盖本机数据库并自动重启（当前库先备份）。</p>
+      </div>
     </form>
   {/if}
 
@@ -515,6 +701,10 @@
 
       <p class="hint">提示：Pulse 前端自身的 JS 堆约 35MB，大头主要是 WebView2 内核自身的缓存与图形缓冲；正式打包（Release）的 Rust 原生部分内存与 CPU 也会低于开发调试包。</p>
     </div>
+  {/if}
+
+  {#if tab === "shortcuts"}
+    <ShortcutSettings />
   {/if}
 
   {#snippet footer()}
@@ -743,6 +933,50 @@
   .backup-row .hint {
     flex: 1 1 220px;
     min-width: 0;
+  }
+  .backup-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    background: var(--surface-1);
+  }
+  .backup-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .backup-item:last-child {
+    border-bottom: none;
+  }
+  .backup-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .backup-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--text-xs);
+    color: var(--text);
+  }
+  .backup-name .mono {
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .backup-sub {
+    font-family: var(--mono);
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
   }
   .toggle-row {
     display: flex;

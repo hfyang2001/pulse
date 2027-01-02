@@ -3,9 +3,11 @@ import type {
   ApiSpec,
   AppSettings,
   AssertionResult,
+  BackupEntry,
   BlobChunk,
   CaseRunResult,
   CommonResponse,
+  CommonResponseRefItem,
   CommonScript,
   Cookie,
   DataInfo,
@@ -16,10 +18,16 @@ import type {
   EnvVarPreviewRow,
   ExtSettings,
   ExtractResult,
+  Favorite,
   Folder,
+  FolderConfig,
   FolderDeleteResult,
+  FullBackupManifest,
   HistoryItem,
+  HistoryPage,
+  HistoryQuery,
   ImportResult,
+  InterfaceChange,
   InterfaceScripts,
   NodeStatus,
   JsonNode,
@@ -30,17 +38,20 @@ import type {
   ParsedCurl,
   Project,
   ProjectCommon,
+  RealtimeRequest,
   ProjectTree,
   ProjectUpdate,
   RequestPayload,
   ResponseExample,
   ResponsePayload,
   RunCollectionPayload,
+  RunImportResult,
   RunItemDetail,
   RunItemResult,
   RunPlanPayload,
   RunReportDetail,
   RunSummary,
+  SelfTestImportResult,
   SelfTestItem,
   SelfTestReport,
   GitRepoInfo,
@@ -87,6 +98,8 @@ export const api = {
   deleteInterface: (id: string) => invoke<void>("delete_interface", { id }),
   moveInterface: (id: string, folderId: string | null) => invoke<void>("move_interface", { id, folderId }),
   duplicateInterface: (id: string) => invoke<ApiSpec>("duplicate_interface", { id }),
+  listInterfaceChanges: (projectId: string, interfaceId?: string | null, limit = 100) =>
+    invoke<InterfaceChange[]>("list_interface_changes", { projectId, interfaceId: interfaceId || null, limit }),
 
   // global search (Rust-side index)
   searchInterfaces: (projectId: string, query: string, limit = 50) =>
@@ -143,15 +156,38 @@ export const api = {
 
   // history
   listHistory: (projectId: string | null, limit = 200) => invoke<HistoryItem[]>("list_history", { projectId, limit }),
+  listHistoryPage: (filter: HistoryQuery) => invoke<HistoryPage>("list_history_page", { filter }),
+  clearHistoryFiltered: (filter: HistoryQuery) => invoke<number>("clear_history_filtered", { filter }),
   deleteHistoryItem: (id: string) => invoke<void>("delete_history_item", { id }),
   clearHistory: (projectId: string | null) => invoke<number>("clear_history", { projectId }),
+
+  // favorites (P1-5)
+  listFavorites: (projectId: string) => invoke<Favorite[]>("list_favorites", { projectId }),
+  saveFavorite: (favorite: Favorite) => invoke<Favorite>("save_favorite", { favorite }),
+  deleteFavorite: (id: string) => invoke<void>("delete_favorite", { id }),
+
+  // folder auth & script inheritance (P1-3)
+  getFolderConfig: (folderId: string) => invoke<FolderConfig>("get_folder_config", { folderId }),
+  saveFolderConfig: (config: FolderConfig) => invoke<FolderConfig>("save_folder_config", { config }),
+
+  // popout window (P2-2 多窗口 / 标签拖出)
+  openPopoutWindow: (tabKey: string, projectId: string) =>
+    invoke<string>("open_popout_window", { tabKey, projectId }),
+
+  // realtime SSE / WebSocket (P1-2)
+  startRealtime: (request: RealtimeRequest) => invoke<string>("start_realtime", { request }),
+  stopRealtime: (connectionId: string) => invoke<void>("stop_realtime", { connectionId }),
+  sendRealtimeMessage: (connectionId: string, text: string) =>
+    invoke<void>("send_realtime_message", { connectionId, text }),
 
   // batch runner
   runCollection: (payload: RunCollectionPayload) => invoke<RunItemResult[]>("run_collection", { payload }),
 
   // .pulse package
-  exportPulse: (projectId: string, path: string) => invoke<string>("export_pulse", { projectId, path }),
-  importPulse: (path: string) => invoke<Project>("import_pulse", { path }),
+  exportPulse: (projectId: string, path: string, password?: string | null, includeSecrets = false) =>
+    invoke<string>("export_pulse", { projectId, path, password: password ?? null, includeSecrets }),
+  importPulse: (path: string, password?: string | null) =>
+    invoke<Project>("import_pulse", { path, password: password ?? null }),
 
   // ===================== Phase C =====================
   listVariables: (projectId: string) => invoke<Variable[]>("list_variables", { projectId }),
@@ -168,6 +204,8 @@ export const api = {
   listCommonResponses: (projectId: string) => invoke<CommonResponse[]>("list_common_responses", { projectId }),
   saveCommonResponse: (resp: CommonResponse) => invoke<CommonResponse>("save_common_response", { resp }),
   deleteCommonResponse: (id: string) => invoke<void>("delete_common_response", { id }),
+  listCommonResponseRefs: (projectId: string, commonId: string) =>
+    invoke<CommonResponseRefItem[]>("list_common_response_refs", { projectId, commonId }),
   listResponseExamples: (interfaceId: string) => invoke<ResponseExample[]>("list_response_examples", { interfaceId }),
   saveResponseExample: (example: ResponseExample) => invoke<ResponseExample>("save_response_example", { example }),
   deleteResponseExample: (id: string) => invoke<void>("delete_response_example", { id }),
@@ -178,12 +216,30 @@ export const api = {
   saveExtSettings: (settings: ExtSettings) => invoke<ExtSettings>("save_ext_settings", { settings }),
   backupDatabase: (targetPath: string) => invoke<string>("backup_database", { targetPath }),
   getDataInfo: () => invoke<DataInfo>("get_data_info"),
+  // backup restore & full migration (P0-2)
+  listBackups: () => invoke<BackupEntry[]>("list_backups"),
+  restoreDatabase: (path: string) => invoke<string>("restore_database", { path }),
+  relaunchApp: () => invoke<void>("relaunch_app"),
+  exportFullBackup: (targetDir: string, includeHistory = true) =>
+    invoke<FullBackupManifest>("export_full_backup", { targetDir, includeHistory }),
+  importFullBackup: (sourceDir: string) => invoke<FullBackupManifest>("import_full_backup", { sourceDir }),
 
   parseCurl: (content: string) => invoke<ParsedCurl>("parse_curl", { content }),
   importData: (projectId: string, format: string, content: string, conflict = "skip") =>
     invoke<ImportResult>("import_data", { projectId, format, content, conflict }),
-  exportData: (projectId: string, format: string, targetPath: string) =>
-    invoke<string>("export_data", { projectId, format, targetPath }),
+  exportData: (
+    projectId: string,
+    format: string,
+    targetPath: string,
+    scope?: { folderId?: string | null; interfaceIds?: string[] | null },
+  ) =>
+    invoke<string>("export_data", {
+      projectId,
+      format,
+      targetPath,
+      folderId: scope?.folderId ?? null,
+      interfaceIds: scope?.interfaceIds ?? null,
+    }),
 
   // ===================== Phase D =====================
   getInterfaceScripts: (interfaceId: string) => invoke<InterfaceScripts>("get_interface_scripts", { interfaceId }),
@@ -211,6 +267,10 @@ export const api = {
   getSelftestImage: (fileName: string) => invoke<string>("get_selftest_image", { fileName }),
   exportSelftestHtml: (reportId: string, path: string) => invoke<string>("export_selftest_html", { reportId, path }),
   exportSelftestCsv: (reportId: string, path: string) => invoke<string>("export_selftest_csv", { reportId, path }),
+  importSelftestFromRun: (reportId: string, runId: string, onlyFailed: boolean, skipExisting: boolean) =>
+    invoke<RunImportResult>("import_selftest_from_run", { reportId, runId, onlyFailed, skipExisting }),
+  importSelftestReport: (projectId: string, path: string) =>
+    invoke<SelfTestImportResult>("import_selftest_report", { projectId, path }),
   readSelftestGitInfo: (repoPath: string) => invoke<GitRepoInfo>("read_selftest_git_info", { repoPath }),
   runTestPlan: (payload: RunPlanPayload) => invoke<RunReportDetail>("run_test_plan", { payload }),
   listRuns: (projectId: string, limit = 50) => invoke<RunSummary[]>("list_runs", { projectId, limit }),
@@ -225,6 +285,7 @@ export const api = {
   stopMockServer: () => invoke<MockServerStatus>("stop_mock_server"),
   getMockStatus: () => invoke<MockServerStatus>("get_mock_status"),
   listMockLogs: (limit = 100) => invoke<MockLogEntry[]>("list_mock_logs", { limit }),
+  previewMockRule: (rule: MockRule, count = 3) => invoke<string[]>("preview_mock_rule", { rule, count }),
 
   // ===================== 第 4 步：测试深度 =====================
   listProjectCases: (projectId: string) => invoke<TestCase[]>("list_project_cases", { projectId }),

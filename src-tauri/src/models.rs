@@ -10,7 +10,7 @@ fn default_body_type() -> String {
     "none".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct KV {
     #[serde(default)]
@@ -21,17 +21,20 @@ pub struct KV {
     pub description: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 敏感值标记（环境变量 / 公共参数）：界面掩码、导出时可剔除
+    #[serde(default)]
+    pub secret: bool,
 }
 
 impl Default for KV {
     fn default() -> Self {
-        Self { key: String::new(), value: String::new(), description: String::new(), enabled: true }
+        Self { key: String::new(), value: String::new(), description: String::new(), enabled: true, secret: false }
     }
 }
 
 impl KV {
     pub fn pair(key: &str, value: &str) -> Self {
-        Self { key: key.into(), value: value.into(), description: String::new(), enabled: true }
+        Self { key: key.into(), value: value.into(), description: String::new(), enabled: true, secret: false }
     }
 }
 
@@ -131,6 +134,13 @@ pub struct AuthConfig {
     pub hmac_header: String,
     pub hmac_header_value: String,
     pub hmac_encoding: String,
+    // JWT 自动签发（HS256 / HS384 / HS512）
+    pub jwt_algorithm: String,
+    pub jwt_secret: String,
+    /// 额外声明（JSON 对象文本），如 {"sub":"user-1","role":"admin"}
+    pub jwt_claims: String,
+    /// 过期秒数（默认 3600；<=0 不写入 exp）
+    pub jwt_exp_seconds: i64,
 }
 
 impl Default for AuthConfig {
@@ -159,6 +169,10 @@ impl Default for AuthConfig {
             hmac_header: "Authorization".into(),
             hmac_header_value: "HMAC-SHA256 {signature}".into(),
             hmac_encoding: "hex".into(),
+            jwt_algorithm: "HS256".into(),
+            jwt_secret: String::new(),
+            jwt_claims: "{}".into(),
+            jwt_exp_seconds: 3600,
         }
     }
 }
@@ -292,11 +306,19 @@ pub struct AppSettings {
     pub ssl_verify: bool,
     /// 自定义 node.exe 可执行文件路径（为空则依次看 PULSE_NODE_PATH 与系统 PATH）
     pub node_path: String,
+    /// 兼容带注释的 JSON（JSONC）：开启后发送 JSON 请求体前自动移除 `//` 与 `/* */` 注释
+    pub json_comments: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self { request_timeout_ms: 30_000, follow_redirects: true, ssl_verify: true, node_path: String::new() }
+        Self {
+            request_timeout_ms: 30_000,
+            follow_redirects: true,
+            ssl_verify: true,
+            node_path: String::new(),
+            json_comments: false,
+        }
     }
 }
 
@@ -454,6 +476,13 @@ pub struct ResponsePayload {
     pub final_url: String,
     pub request_headers: Vec<KV>,
     pub unresolved: Vec<String>,
+    /// 实际发出的请求地址（初始地址，未跟随重定向；动态变量已解析为本次的值）。
+    pub request_url: String,
+    /// 实际发出的请求体文本（动态变量已解析；超过 64 KB 截断，二进制体为空并置 request_body_binary）。
+    pub request_body: String,
+    pub request_body_truncated: bool,
+    pub request_body_size: usize,
+    pub request_body_binary: bool,
     /// Number of `Set-Cookie` cookies stored into the project's cookie jar for this response.
     pub cookies_saved: usize,
     /// Approximate size in bytes of the outgoing request (headers + body).
@@ -534,6 +563,31 @@ pub struct HistoryItem {
     pub error: Option<String>,
     pub created_at: i64,
     pub request: HistoryRequest,
+    /// 本次实际发出的请求快照（动态变量已解析、敏感请求头已脱敏）；旧记录没有该字段。
+    pub resolved: Option<HistoryResolved>,
+}
+
+/// 一次请求实际发出内容的快照：发送瞬间解析后的 URL / 请求头（敏感头脱敏）/ 请求体文本。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryResolved {
+    #[serde(default)]
+    pub url: String,
+    /// 跟随重定向后的最终地址（未重定向时与 url 相同）。
+    #[serde(default)]
+    pub final_url: String,
+    /// 实际发送的请求头（Authorization / Cookie / Token 等敏感头已脱敏为 ***）。
+    #[serde(default)]
+    pub headers: Vec<KV>,
+    /// 实际发送的请求体文本（动态变量已解析；超过 64 KB 截断；二进制体为空）。
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub body_truncated: bool,
+    #[serde(default)]
+    pub body_size: usize,
+    #[serde(default)]
+    pub body_binary: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -614,6 +668,31 @@ pub struct PulsePackage {
     pub folders: Vec<Folder>,
     pub interfaces: Vec<ApiSpec>,
     pub environments: Vec<Environment>,
+    /// Version 3+（完整项目包）：以下字段全部可选，旧 v1/v2 包缺失时按空处理。
+    #[serde(default)]
+    pub variables: Vec<crate::vars::Variable>,
+    #[serde(default)]
+    pub project_common: Option<crate::vars::ProjectCommon>,
+    #[serde(default)]
+    pub data_models: Vec<crate::docs_c::DataModel>,
+    #[serde(default)]
+    pub common_responses: Vec<crate::docs_c::CommonResponse>,
+    #[serde(default)]
+    pub response_examples: Vec<crate::docs_c::ResponseExample>,
+    #[serde(default)]
+    pub interface_scripts: Vec<crate::script::InterfaceScripts>,
+    #[serde(default)]
+    pub cases: Vec<crate::cases::TestCase>,
+    #[serde(default)]
+    pub mock_rules: Vec<crate::mock::MockRule>,
+    #[serde(default)]
+    pub test_datasets: Vec<crate::testing::TestDataset>,
+    #[serde(default)]
+    pub scenarios: Vec<crate::testing::Scenario>,
+    #[serde(default)]
+    pub schedules: Vec<crate::testing::Schedule>,
+    #[serde(default)]
+    pub common_scripts: Vec<crate::testing::CommonScript>,
 }
 
 #[cfg(test)]
@@ -710,7 +789,7 @@ mod tests {
         assert_eq!(KV::pair("a", "b").description, "");
         assert_eq!(KV::default().description, "");
         let kv_out =
-            serde_json::to_string(&KV { key: "k".into(), value: "v".into(), description: "说明".into(), enabled: true })
+            serde_json::to_string(&KV { key: "k".into(), value: "v".into(), description: "说明".into(), enabled: true, secret: false })
                 .unwrap();
         assert!(kv_out.contains(r#""description":"说明""#), "missing description in {kv_out}");
         let kv_round: KV = serde_json::from_str(&kv_out).unwrap();
@@ -821,6 +900,11 @@ mod tests {
             final_url: String::new(),
             request_headers: vec![],
             unresolved: vec![],
+            request_url: "https://example.com/api".into(),
+            request_body: r#"{"id":"u-1"}"#.into(),
+            request_body_truncated: false,
+            request_body_size: 12,
+            request_body_binary: false,
             cookies_saved: 3,
             request_size_bytes: 42,
             body_b64: Some("AAEC".into()),
@@ -842,6 +926,27 @@ mod tests {
         let resp_out = serde_json::to_string(&resp).unwrap();
         assert!(resp_out.contains(r#""cookiesSaved":3"#));
         assert!(resp_out.contains(r#""requestSizeBytes":42"#));
+        assert!(resp_out.contains(r#""requestUrl":"https://example.com/api""#));
+        assert!(resp_out.contains(r#""requestBody":"{\"id\":\"u-1\"}""#));
+        assert!(resp_out.contains(r#""requestBodySize":12"#));
+        assert!(resp_out.contains(r#""requestBodyTruncated":false"#));
+        assert!(resp_out.contains(r#""requestBodyBinary":false"#));
+        // 历史实际请求快照序列化为 camelCase
+        let resolved = HistoryResolved {
+            url: "https://example.com/api".into(),
+            final_url: "https://example.com/api/v2".into(),
+            headers: vec![KV::pair("Authorization", "Bearer ***")],
+            body: r#"{"id":"u-1"}"#.into(),
+            body_truncated: true,
+            body_size: 70000,
+            body_binary: false,
+        };
+        let resolved_out = serde_json::to_string(&resolved).unwrap();
+        for key in ["url", "finalUrl", "headers", "body", "bodyTruncated", "bodySize", "bodyBinary"] {
+            assert!(resolved_out.contains(&format!(r#""{key}":"#)), "missing {key} in {resolved_out}");
+        }
+        let back: HistoryResolved = serde_json::from_str(&resolved_out).unwrap();
+        assert_eq!(back, resolved);
         assert!(resp_out.contains(r#""bodyB64":"AAEC""#));
         assert!(resp_out.contains(r#""responseCookies":"#));
         for key in ["name", "value", "domain", "path", "expiresAt", "httpOnly", "secure", "sameSite", "stored", "expired"] {

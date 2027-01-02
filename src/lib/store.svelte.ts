@@ -6,6 +6,8 @@ import { modelIdFromSchema } from "./modelRef";
 import { computeChannelBaseUrl, extractHostAndScheme, isChannelComposeActive } from "./channelCompose";
 import { itemsFromCandidates, type GenSourceCandidate } from "./selftestReview";
 import { childrenFolders, childrenInterfaces, isDescendantOrSelf } from "./tree";
+import { defaultShortcuts, loadShortcuts, normalizeCombo, persistShortcuts, SHORTCUT_DEFS } from "./shortcuts";
+import { MOCK_TYPES } from "./mockData";
 import type {
   ApiSpec,
   ApiDesignParams,
@@ -25,8 +27,10 @@ import type {
   EnvStack,
   EnvVarPreviewRow,
   ExtSettings,
+  Favorite,
   Folder,
   HistoryItem,
+  HistoryRequest,
   ImportResult,
   ModelReferenceItem,
   KV,
@@ -105,7 +109,7 @@ export interface SaveCaseDialogState {
   note: string;
   saveResponse: boolean;
 }
-export type TabView = "run" | "doc" | "design";
+export type TabView = "run" | "doc" | "design" | "changes";
 
 export interface TabState {
   key: string;
@@ -285,12 +289,29 @@ export type ThemeMode = "system" | "dark" | "light";
 export type AccentName = "iris" | "cyan" | "emerald" | "amber" | "rose";
 export type FontSize = "sm" | "md" | "lg";
 
-export const BUILTIN_VARS: Array<{ key: string; desc: string }> = [
+const BASE_BUILTIN_VARS: Array<{ key: string; desc: string }> = [
   { key: "$timestamp", desc: "当前 Unix 时间戳（秒）" },
   { key: "$timestampMs", desc: "当前 Unix 时间戳（毫秒）" },
   { key: "$uuid", desc: "随机 UUID" },
   { key: "$randomInt", desc: "0–100000 随机整数" },
+  { key: "$randomFloat", desc: "0–1 随机小数" },
+  { key: "$randomBool", desc: "随机布尔值" },
+  { key: "$randomString", desc: "8 位随机字符串" },
+  { key: "$randomColor", desc: "随机颜色" },
+  { key: "$date", desc: "当前日期 YYYY-MM-DD" },
+  { key: "$isoDate", desc: "当前 ISO 时间" },
 ];
+
+/** 内置动态变量（基础变量 + Mock 数据生成器）；供 {{ 变量补全与插入动态值共用。 */
+export const BUILTIN_VARS: Array<{ key: string; desc: string }> = (() => {
+  const map = new Map<string, string>();
+  for (const v of BASE_BUILTIN_VARS) map.set(v.key, v.desc);
+  for (const t of MOCK_TYPES) {
+    const key = t.token.slice(2, -2);
+    if (!map.has(key)) map.set(key, t.hint);
+  }
+  return Array.from(map.entries()).map(([key, desc]) => ({ key, desc }));
+})();
 
 export function normalizeKV(row: Partial<KV> | null | undefined): KV {
   return {
@@ -419,10 +440,11 @@ export type ModalKind =
   | "importExport"
   | "testCenter"
   | "mock"
-  | "code";
+  | "code"
+  | "folderConfig";
 
 /** 左侧模块栏的一级模块。 */
-export type ModuleId = "overview" | "api" | "test" | "mock" | "models" | "selftest" | "tools" | "settings";
+export type ModuleId = "overview" | "api" | "realtime" | "test" | "mock" | "models" | "selftest" | "tools" | "settings";
 
 /** 扩展设置默认值（与后端 netclient::ExtSettings 默认一致）。 */
 export function defaultExtSettings(): ExtSettings {
@@ -487,6 +509,10 @@ export function emptyAuth(): AuthConfig {
     hmacHeader: "Authorization",
     hmacHeaderValue: "HMAC-SHA256 {signature}",
     hmacEncoding: "hex",
+    jwtAlgorithm: "HS256",
+    jwtSecret: "",
+    jwtClaims: "{}",
+    jwtExpSeconds: 3600,
   };
 }
 
@@ -628,8 +654,14 @@ class PulseStore {
   tabs = $state<TabState[]>([]);
   activeTabKey = $state<string | null>(null);
   history = $state<HistoryItem[]>([]);
+  /** 服务端筛选分页状态（P1-5） */
+  historyTotal = $state(0);
+  historyHasMore = $state(false);
+  historyLoading = $state(false);
+  historyFilter = $state({ keyword: "", method: "", statusKey: "all", timeKey: "all" });
+  favorites = $state<Favorite[]>([]);
   cookies = $state<Cookie[]>([]);
-  settings = $state<AppSettings>({ requestTimeoutMs: 30000, followRedirects: true, sslVerify: true });
+  settings = $state<AppSettings>({ requestTimeoutMs: 30000, followRedirects: true, sslVerify: true, jsonComments: false });
 
   // ---- Phase C: 变量 / 公共参数 / 文档数据 / 网络与数据设置 ----
   variables = $state<Variable[]>([]);
@@ -640,12 +672,14 @@ class PulseStore {
   dataModels = $state<DataModel[]>([]);
   /** 数据模型级联同步完成时递增，通知已打开的接口设计页刷新参考响应等外部数据 */
   modelCascadeVersion = $state(0);
+  /** 公共响应 / 数据模型列表刷新版本号：用于参考响应编辑区刷新被级联更新的示例 */
+  docsVersion = $state(0);
   /** 点击模型引用项跳转到接口设计的指定区块（请求 Body 或参考响应） */
   designFocusSection = $state<{ interfaceId: string; section: "requestBody" | "response"; exampleId?: string; ts: number } | null>(null);
   commonResponses = $state<CommonResponse[]>([]);
 
   rightOpen = $state(true);
-  rightTab = $state<"history" | "docs">("history");
+  rightTab = $state<"history" | "docs" | "favorites">("history");
   /** 当前一级模块（接口 / 测试 / Mock / 数据模型 / 设置 / 概览）。 */
   module = $state<ModuleId>("api");
   modal = $state<ModalKind>(null);
@@ -660,11 +694,47 @@ class PulseStore {
   saveRespByTabKey = $state<Record<string, boolean>>({});
   confirmClose = $state<ConfirmCloseState | null>(null);
   folderDeleteTarget = $state<Folder | null>(null);
+  /** 目录鉴权与脚本配置弹窗目标（P1-3） */
+  folderConfigTarget = $state<Folder | null>(null);
+  openFolderConfig(folder: Folder) {
+    this.folderConfigTarget = folder;
+    this.modal = "folderConfig";
+  }
   paletteOpen = $state(false);
   toasts = $state<Toast[]>([]);
 
   theme = $state<ThemeMode>("system");
   accent = $state<AccentName>("iris");
+  /** 全局快捷键映射（自定义，localStorage 持久化） */
+  shortcuts = $state<Record<string, string>>(loadShortcuts());
+  shortcutFor(id: string): string {
+    return this.shortcuts[id] ?? "";
+  }
+  /** 更新某个动作快捷键；若与其它动作冲突则自动交换绑定 */
+  setShortcut(id: string, combo: string) {
+    const normalized = normalizeCombo(combo);
+    const next = { ...this.shortcuts };
+    const old = next[id] ?? "";
+    if (normalized) {
+      for (const def of SHORTCUT_DEFS) {
+        if (def.id !== id && next[def.id] === normalized) next[def.id] = old;
+      }
+    }
+    next[id] = normalized;
+    this.shortcuts = next;
+    persistShortcuts(next);
+  }
+  resetShortcut(id: string) {
+    const def = SHORTCUT_DEFS.find((d) => d.id === id);
+    if (def) this.setShortcut(id, def.defaultKey);
+  }
+  resetAllShortcuts() {
+    this.shortcuts = defaultShortcuts();
+    persistShortcuts(this.shortcuts);
+  }
+  /** 独立窗口模式（P2-2）：由 URL `?popout=<tabKey>&project=<projectId>` 指定，仅恢复单个标签 */
+  popoutKey = $state<string | null>(null);
+  popoutProjectId = $state<string | null>(null);
   fontSize = $state<FontSize>("md");
 
   splitMode = $state<SplitMode>("rows");
@@ -1012,7 +1082,15 @@ class PulseStore {
   async loadSettings() {
     try {
       const s = await api.getSettings();
-      if (s) this.settings = s;
+      if (s) {
+        this.settings = {
+          requestTimeoutMs: s.requestTimeoutMs ?? 30000,
+          followRedirects: s.followRedirects ?? true,
+          sslVerify: s.sslVerify ?? true,
+          nodePath: s.nodePath,
+          jsonComments: s.jsonComments ?? false,
+        };
+      }
     } catch {
       /* keep local defaults */
     }
@@ -1078,6 +1156,8 @@ class PulseStore {
       if (this.activeProjectId !== pid) return;
       this.dataModels = models ?? [];
       this.commonResponses = responses ?? [];
+      // 通知已打开的参考响应编辑区：公共响应可能已级联更新，需要刷新示例列表
+      this.docsVersion += 1;
     } catch {
       /* 保持现有值 */
     }
@@ -1197,8 +1277,17 @@ class PulseStore {
       if (this.projects.length === 0) {
         await this.seedDemo();
       }
+      // 独立窗口：读取 URL 上的 popout / project 参数
+      const params = new URLSearchParams(window.location.search);
+      const popKey = params.get("popout");
+      if (popKey) {
+        this.popoutKey = popKey;
+        this.popoutProjectId = params.get("project");
+      }
       const remembered = localStorage.getItem("pulse.activeProject");
-      const target = this.projects.find((p) => p.id === remembered) ?? this.projects[0];
+      const target = this.popoutProjectId
+        ? this.projects.find((p) => p.id === this.popoutProjectId) ?? this.projects[0]
+        : this.projects.find((p) => p.id === remembered) ?? this.projects[0];
       if (target) await this.selectProject(target.id, true);
     } catch (e) {
       this.toast(errorText(e), "err");
@@ -1297,18 +1386,23 @@ class PulseStore {
     this.activeProjectId = id;
     localStorage.setItem("pulse.activeProject", id);
 
-    const [tree, envs, hist, cookieList] = await Promise.all([
+    this.historyFilter = { keyword: "", method: "", statusKey: "all", timeKey: "all" };
+    const [tree, envs, histPage, cookieList, favs] = await Promise.all([
       api.listTree(id),
       api.listEnvironments(id),
-      api.listHistory(id, 1000),
+      api.listHistoryPage({ projectId: id, limit: 100 }),
       api.listCookies(id),
+      api.listFavorites(id),
     ]);
     this.folders = tree.folders;
     this.interfaces = tree.interfaces;
     this.collapsedIds = loadCollapsed(id);
     this.environments = envs;
-    this.history = hist;
+    this.history = histPage.items;
+    this.historyTotal = histPage.total;
+    this.historyHasMore = histPage.items.length < histPage.total;
     this.cookies = cookieList;
+    this.favorites = favs;
 
     const rememberedEnv = localStorage.getItem("pulse.env." + id);
     const baseOnly = envs.filter((e) => (e.kind ?? "base") !== "overlay");
@@ -1330,6 +1424,26 @@ class PulseStore {
     await Promise.all([this.loadVariables(), this.loadProjectCommon(), this.loadDocsData()]);
 
     this.restoreTabs(id);
+    if (this.popoutKey && id === this.popoutProjectId) {
+      // 独立窗口只保留被拖出的那一个标签：优先读取拖出时保存的单标签快照，
+      // 避免主窗口关闭标签后重写 localStorage 列表导致新窗口读不到目标标签的竞态。
+      let only: TabState | null = null;
+      const snapKey = "pulse.popout." + this.popoutKey;
+      const snap = loadJson<{ projectId?: string; tab?: unknown }>(snapKey, {});
+      if (snap.tab && snap.projectId === id) only = this.parseStoredTab(snap.tab, id, new Set());
+      if (!only) only = this.tabs.find((t) => t.key === this.popoutKey) ?? null;
+      this.tabs = only ? [only] : [];
+      this.activeTabKey = only ? only.key : null;
+      this.resetResponseState();
+      // 快照已被消费，清理避免占用 localStorage
+      try {
+        localStorage.removeItem(snapKey);
+      } catch {
+        /* ignore */
+      }
+      if (!only) await this.newQuickRequest();
+      return;
+    }
     if (this.tabs.length === 0 && this.interfaces.length > 0) {
       this.openInterfaceTab(this.interfaces[0], "run", false);
     }
@@ -1583,27 +1697,32 @@ class PulseStore {
     this.respCancelled = false;
   }
 
+  /** 把标签序列化为可写入 localStorage / 独立窗口快照的普通对象。 */
+  private serializeTab(t: TabState) {
+    if (t.kind === "interface") return { kind: "interface", key: t.key, interfaceId: t.draft.interfaceId, view: t.view };
+    if (t.kind === "case") {
+      return {
+        kind: "case",
+        key: t.key,
+        view: "run",
+        draft: $state.snapshot(t.draft),
+        caseMeta: $state.snapshot(t.caseMeta ?? null),
+        caseBaseSig: t.caseBaseSig ?? "",
+      };
+    }
+    if (t.kind === "model") {
+      return { kind: "model", key: t.key, view: "run", modelMeta: $state.snapshot(t.modelMeta ?? null), modelBaseSig: t.modelBaseSig ?? "" };
+    }
+    return { kind: "quick", key: t.key, view: "run", draft: $state.snapshot(t.draft) };
+  }
+
   persistTabs() {
     if (!this.activeProjectId) return;
+    // 独立窗口不改写主窗口的标签持久化，避免只含单标签的快照覆盖主窗口标签列表
+    if (this.popoutKey && this.activeProjectId === this.popoutProjectId) return;
     const payload = {
       activeKey: this.activeTabKey,
-      tabs: this.tabs.map((t) => {
-        if (t.kind === "interface") return { kind: "interface", key: t.key, interfaceId: t.draft.interfaceId, view: t.view };
-        if (t.kind === "case") {
-          return {
-            kind: "case",
-            key: t.key,
-            view: "run",
-            draft: $state.snapshot(t.draft),
-            caseMeta: $state.snapshot(t.caseMeta ?? null),
-            caseBaseSig: t.caseBaseSig ?? "",
-          };
-        }
-        if (t.kind === "model") {
-          return { kind: "model", key: t.key, view: "run", modelMeta: $state.snapshot(t.modelMeta ?? null), modelBaseSig: t.modelBaseSig ?? "" };
-        }
-        return { kind: "quick", key: t.key, view: "run", draft: $state.snapshot(t.draft) };
-      }),
+      tabs: this.tabs.map((t) => this.serializeTab(t)),
     };
     try {
       localStorage.setItem("pulse.tabs." + this.activeProjectId, JSON.stringify(payload));
@@ -1620,66 +1739,81 @@ class PulseStore {
     }, 300);
   }
 
+  /** 解析单条持久化的标签条目（供主窗口恢复与独立窗口单标签快照共用）。 */
+  private parseStoredTab(entry: unknown, projectId: string, seen: Set<string>): TabState | null {
+    if (!entry || typeof entry !== "object") return null;
+    const raw = entry as Record<string, unknown>;
+    const view: TabView = raw.view === "doc" || raw.view === "design" || raw.view === "changes" ? raw.view : "run";
+    if (raw.kind === "interface" && typeof raw.interfaceId === "string") {
+      const spec = this.interfaces.find((i) => i.id === raw.interfaceId);
+      if (!spec) return null;
+      const key = "if:" + spec.id;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      return { key, kind: "interface", view, draft: draftFromSpec(spec), saved: cloneSpec(spec) };
+    }
+    if (raw.kind === "quick" && raw.draft && typeof raw.draft === "object") {
+      const key = typeof raw.key === "string" && raw.key.startsWith("quick:") ? raw.key : "quick:" + uid();
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const draft = normalizeDraftFromStorage(raw.draft, projectId, key);
+      return { key, kind: "quick", view: "run", draft, saved: null };
+    }
+    if (raw.kind === "case" && raw.draft && typeof raw.draft === "object" && raw.caseMeta && typeof raw.caseMeta === "object") {
+      const cm = raw.caseMeta as Partial<CaseTabMeta>;
+      const key = typeof raw.key === "string" && raw.key.startsWith("case:") ? raw.key : "case:new:" + uid();
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const rawD = raw.draft as Partial<Draft>;
+      const draft = normalizeDraftFromStorage(raw.draft, projectId, typeof rawD.interfaceId === "string" && rawD.interfaceId ? rawD.interfaceId : key);
+      draft.interfaceId = draft.interfaceId.startsWith("case:") ? "" : draft.interfaceId;
+      const ifaceId = typeof rawD.interfaceId === "string" ? rawD.interfaceId : "";
+      draft.interfaceId = ifaceId;
+      if (!ifaceId || !this.interfaces.some((i) => i.id === ifaceId)) return null;
+      const meta: CaseTabMeta = {
+        caseId: typeof cm.caseId === "string" && cm.caseId ? cm.caseId : null,
+        name: typeof cm.name === "string" ? cm.name : "",
+        category: typeof cm.category === "string" && cm.category ? cm.category : "正向",
+        tags: Array.isArray(cm.tags) ? cm.tags.filter((x): x is string => typeof x === "string") : [],
+        note: typeof cm.note === "string" ? cm.note : "",
+        enabled: cm.enabled !== false,
+        variants: Array.isArray(cm.variants) ? (cm.variants as CaseVariant[]) : [],
+        assertions: Array.isArray(cm.assertions) ? (cm.assertions as Assertion[]) : [],
+        extracts: Array.isArray(cm.extracts) ? (cm.extracts as ExtractRule[]) : [],
+        sortOrder: typeof cm.sortOrder === "number" ? cm.sortOrder : 0,
+        createdAt: typeof cm.createdAt === "number" ? cm.createdAt : 0,
+      };
+      const sig = typeof raw.caseBaseSig === "string" ? raw.caseBaseSig : caseSig(meta, draft);
+      return { key, kind: "case", view: "run", draft, saved: this.interfaces.find((i) => i.id === ifaceId) ?? null, caseMeta: meta, caseBaseSig: sig };
+    }
+    if (raw.kind === "model" && raw.modelMeta && typeof raw.modelMeta === "object") {
+      const mm = raw.modelMeta as Partial<ModelTabMeta>;
+      const key = typeof raw.key === "string" && raw.key.startsWith("model:") ? raw.key : "model:new:" + uid();
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const meta: ModelTabMeta = {
+        modelId: typeof mm.modelId === "string" && mm.modelId ? mm.modelId : null,
+        name: typeof mm.name === "string" ? mm.name : "",
+        description: typeof mm.description === "string" ? mm.description : "",
+        schemaJson: typeof mm.schemaJson === "string" && mm.schemaJson.trim() ? mm.schemaJson : '{"type":"object","properties":{}}',
+        createdAt: typeof mm.createdAt === "number" ? mm.createdAt : 0,
+      };
+      const draft = newQuickDraft(projectId, key);
+      draft.name = meta.name || "数据模型";
+      const sig = typeof raw.modelBaseSig === "string" ? raw.modelBaseSig : modelMetaSig(meta);
+      return { key, kind: "model", view: "run", draft, saved: null, modelMeta: meta, modelBaseSig: sig };
+    }
+    return null;
+  }
+
   restoreTabs(projectId: string) {
     const stored = loadJson<{ activeKey?: string | null; tabs?: unknown[] }>("pulse.tabs." + projectId, {});
     const list = Array.isArray(stored.tabs) ? stored.tabs : [];
     const tabs: TabState[] = [];
+    const seen = new Set<string>();
     for (const entry of list) {
-      if (!entry || typeof entry !== "object") continue;
-      const raw = entry as Record<string, unknown>;
-      const view: TabView = raw.view === "doc" || raw.view === "design" ? raw.view : "run";
-      if (raw.kind === "interface" && typeof raw.interfaceId === "string") {
-        const spec = this.interfaces.find((i) => i.id === raw.interfaceId);
-        if (!spec) continue;
-        const key = "if:" + spec.id;
-        if (tabs.some((t) => t.key === key)) continue;
-        tabs.push({ key, kind: "interface", view, draft: draftFromSpec(spec), saved: cloneSpec(spec) });
-      } else if (raw.kind === "quick" && raw.draft && typeof raw.draft === "object") {
-        const key = typeof raw.key === "string" && raw.key.startsWith("quick:") ? raw.key : "quick:" + uid();
-        if (tabs.some((t) => t.key === key)) continue;
-        const draft = normalizeDraftFromStorage(raw.draft, projectId, key);
-        tabs.push({ key, kind: "quick", view: "run", draft, saved: null });
-      } else if (raw.kind === "case" && raw.draft && typeof raw.draft === "object" && raw.caseMeta && typeof raw.caseMeta === "object") {
-        const cm = raw.caseMeta as Partial<CaseTabMeta>;
-        const key = typeof raw.key === "string" && raw.key.startsWith("case:") ? raw.key : "case:new:" + uid();
-        if (tabs.some((t) => t.key === key)) continue;
-        const rawD = raw.draft as Partial<Draft>;
-        const draft = normalizeDraftFromStorage(raw.draft, projectId, typeof rawD.interfaceId === "string" && rawD.interfaceId ? rawD.interfaceId : key);
-        draft.interfaceId = draft.interfaceId.startsWith("case:") ? "" : draft.interfaceId;
-        const ifaceId = typeof rawD.interfaceId === "string" ? rawD.interfaceId : "";
-        draft.interfaceId = ifaceId;
-        if (!ifaceId || !this.interfaces.some((i) => i.id === ifaceId)) continue;
-        const meta: CaseTabMeta = {
-          caseId: typeof cm.caseId === "string" && cm.caseId ? cm.caseId : null,
-          name: typeof cm.name === "string" ? cm.name : "",
-          category: typeof cm.category === "string" && cm.category ? cm.category : "正向",
-          tags: Array.isArray(cm.tags) ? cm.tags.filter((x): x is string => typeof x === "string") : [],
-          note: typeof cm.note === "string" ? cm.note : "",
-          enabled: cm.enabled !== false,
-          variants: Array.isArray(cm.variants) ? (cm.variants as CaseVariant[]) : [],
-          assertions: Array.isArray(cm.assertions) ? (cm.assertions as Assertion[]) : [],
-          extracts: Array.isArray(cm.extracts) ? (cm.extracts as ExtractRule[]) : [],
-          sortOrder: typeof cm.sortOrder === "number" ? cm.sortOrder : 0,
-          createdAt: typeof cm.createdAt === "number" ? cm.createdAt : 0,
-        };
-        const sig = typeof raw.caseBaseSig === "string" ? raw.caseBaseSig : caseSig(meta, draft);
-        tabs.push({ key, kind: "case", view: "run", draft, saved: this.interfaces.find((i) => i.id === ifaceId) ?? null, caseMeta: meta, caseBaseSig: sig });
-      } else if (raw.kind === "model" && raw.modelMeta && typeof raw.modelMeta === "object") {
-        const mm = raw.modelMeta as Partial<ModelTabMeta>;
-        const key = typeof raw.key === "string" && raw.key.startsWith("model:") ? raw.key : "model:new:" + uid();
-        if (tabs.some((t) => t.key === key)) continue;
-        const meta: ModelTabMeta = {
-          modelId: typeof mm.modelId === "string" && mm.modelId ? mm.modelId : null,
-          name: typeof mm.name === "string" ? mm.name : "",
-          description: typeof mm.description === "string" ? mm.description : "",
-          schemaJson: typeof mm.schemaJson === "string" && mm.schemaJson.trim() ? mm.schemaJson : '{"type":"object","properties":{}}',
-          createdAt: typeof mm.createdAt === "number" ? mm.createdAt : 0,
-        };
-        const draft = newQuickDraft(projectId, key);
-        draft.name = meta.name || "数据模型";
-        const sig = typeof raw.modelBaseSig === "string" ? raw.modelBaseSig : modelMetaSig(meta);
-        tabs.push({ key, kind: "model", view: "run", draft, saved: null, modelMeta: meta, modelBaseSig: sig });
-      }
+      const tab = this.parseStoredTab(entry, projectId, seen);
+      if (tab) tabs.push(tab);
     }
     this.tabs = tabs;
     const storedActive = typeof stored.activeKey === "string" ? stored.activeKey : null;
@@ -1809,6 +1943,54 @@ class PulseStore {
     const idx = this.tabs.findIndex((t) => t.key === this.activeTabKey);
     const next = this.tabs[(idx + delta + this.tabs.length) % this.tabs.length];
     if (next) void this.activateTab(next.key);
+  }
+
+  /**
+   * 把某个标签拖出为独立窗口：先保证草稿快照写入（接口草稿落库 / 其它标签由 persistTabs 写入 localStorage），
+   * 再通知后端创建 `?popout=<key>&project=<id>` 新窗口，最后从当前窗口移除该标签。
+   */
+  async popoutTab(key: string) {
+    if (!this.activeProjectId) return;
+    const tab = this.tabs.find((t) => t.key === key);
+    if (!tab) return;
+    if (tab.kind === "interface") {
+      if (this.activeTabKey === key) {
+        await this.saveDraft();
+      } else {
+        const prev = this.activeTabKey;
+        this.activeTabKey = key;
+        this.resetResponseState();
+        await this.saveDraft();
+        this.activeTabKey = prev;
+      }
+    }
+    this.persistTabs();
+    // 为独立窗口保存单标签快照：主窗口随后会关闭该标签并重写 pulse.tabs.<pid>，
+    // 新窗口若直接读主列表可能因时序拿不到被拖出的标签。
+    const storedTab = this.tabs.find((t) => t.key === key);
+    if (storedTab) {
+      try {
+        localStorage.setItem(
+          "pulse.popout." + key,
+          JSON.stringify({ projectId: this.activeProjectId, tab: this.serializeTab(storedTab) }),
+        );
+      } catch {
+        /* quota exceeded: 仅影响独立窗口首次恢复，会回退到读取主标签列表 */
+      }
+    }
+    try {
+      await api.openPopoutWindow(key, this.activeProjectId);
+      this.closeTabs([key]);
+      this.toast("已在新窗口打开该标签", "ok");
+    } catch (e) {
+      // 打开失败时清理快照，避免残留
+      try {
+        localStorage.removeItem("pulse.popout." + key);
+      } catch {
+        /* ignore */
+      }
+      this.toast("打开独立窗口失败：" + errorText(e), "err");
+    }
   }
 
   setView(view: TabView) {
@@ -3414,34 +3596,107 @@ class PulseStore {
     }
   }
 
-  async refreshHistory() {
-    if (!this.activeProjectId) return;
+  // ===================== history & favorites (P1-5) =====================
+
+  /** 把界面筛选状态翻译成后端查询条件：状态段 / 时间范围在本地换算为状态码上下限与起始时间。 */
+  private historyQueryFilter(): {
+    keyword: string;
+    method: string;
+    statusMin: number | null;
+    statusMax: number | null;
+    errorOnly: boolean;
+    from: number | null;
+    to: number | null;
+  } {
+    const f = this.historyFilter;
+    let statusMin: number | null = null;
+    let statusMax: number | null = null;
+    let errorOnly = false;
+    if (f.statusKey === "error") errorOnly = true;
+    else if (f.statusKey === "ok") {
+      statusMin = 200;
+      statusMax = 299;
+    } else if (f.statusKey === "redirect") {
+      statusMin = 300;
+      statusMax = 399;
+    } else if (f.statusKey === "client") {
+      statusMin = 400;
+      statusMax = 499;
+    } else if (f.statusKey === "server") {
+      statusMin = 500;
+      statusMax = 599;
+    }
+    let from: number | null = null;
+    const now = Date.now();
+    if (f.timeKey === "1h") from = now - 3_600_000;
+    else if (f.timeKey === "today") {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      from = d.getTime();
+    } else if (f.timeKey === "7d") from = now - 7 * 86_400_000;
+    else if (f.timeKey === "30d") from = now - 30 * 86_400_000;
+    return { keyword: f.keyword.trim(), method: f.method, statusMin, statusMax, errorOnly, from, to: null };
+  }
+
+  /** 服务端分页加载历史：reset=true 从第一页重载，否则追加下一页。 */
+  async loadHistoryPage(reset = true) {
+    if (!this.activeProjectId) {
+      this.history = [];
+      this.historyTotal = 0;
+      this.historyHasMore = false;
+      return;
+    }
+    if (this.historyLoading && !reset) return;
+    this.historyLoading = true;
     try {
-      this.history = await api.listHistory(this.activeProjectId, 1000);
+      const page = await api.listHistoryPage({
+        projectId: this.activeProjectId,
+        ...this.historyQueryFilter(),
+        offset: reset ? 0 : this.history.length,
+        limit: 100,
+      });
+      this.history = reset ? page.items : [...this.history, ...page.items];
+      this.historyTotal = page.total;
+      this.historyHasMore = this.history.length < page.total;
     } catch {
       /* ignore */
+    } finally {
+      this.historyLoading = false;
     }
   }
 
-  /** Load a history entry into a new quick-request tab (does not overwrite the current interface). */
-  async openHistoryAsQuick(item: HistoryItem) {
+  async setHistoryFilter(patch: Partial<{ keyword: string; method: string; statusKey: string; timeKey: string }>) {
+    this.historyFilter = { ...this.historyFilter, ...patch };
+    await this.loadHistoryPage(true);
+  }
+
+  async loadMoreHistory() {
+    await this.loadHistoryPage(false);
+  }
+
+  async refreshHistory() {
+    await this.loadHistoryPage(true);
+  }
+
+  /** 把一条请求快照开成新的快捷标签（历史与收藏共用）。 */
+  async openSnapshotAsQuick(name: string, req: HistoryRequest, createdAt = Date.now()) {
     if (!this.activeProjectId) return;
-    const req = $state.snapshot(item.request);
-    const body = normalizeBody(req);
+    const r = $state.snapshot(req) as HistoryRequest;
+    const body = normalizeBody(r);
     const key = "quick:" + uid();
     const draft: Draft = {
       interfaceId: key,
       projectId: this.activeProjectId,
       folderId: null,
-      name: item.name?.trim() && item.name.trim() !== "快捷请求" ? item.name.trim() : "历史请求",
-      method: req.method || "GET",
-      url: req.url ?? "",
-      params: paramsFromUrl(req.url ?? "").map(normalizeKV),
-      headers: (req.headers ?? []).map(normalizeKV),
-      auth: normalizeAuth(req.auth),
+      name: name?.trim() && name.trim() !== "快捷请求" ? name.trim() : "快捷请求",
+      method: r.method || "GET",
+      url: r.url ?? "",
+      params: paramsFromUrl(r.url ?? "").map(normalizeKV),
+      headers: (r.headers ?? []).map(normalizeKV),
+      auth: normalizeAuth(r.auth),
       bodyType: body.bodyType,
       bodyRawLang: body.bodyRawLang,
-      body: req.body ?? "",
+      body: r.body ?? "",
       bodyFields: body.bodyFields,
       bodyFile: body.bodyFile,
       graphqlVariables: body.graphqlVariables,
@@ -3453,13 +3708,21 @@ class PulseStore {
       tags: [],
       owner: "",
       designParams: defaultDesignParams(),
-      createdAt: item.createdAt || Date.now(),
+      createdAt,
     };
     await this.saveDraft();
     const tab: TabState = { key, kind: "quick", view: "run", draft, saved: null };
     this.tabs = [...this.tabs, tab];
     this.activateTabSync(key);
     this.persistTabs();
+  }
+
+  async openHistoryAsQuick(item: HistoryItem) {
+    await this.openSnapshotAsQuick(
+      item.name?.trim() && item.name.trim() !== "快捷请求" ? item.name.trim() : "历史请求",
+      item.request,
+      item.createdAt || Date.now(),
+    );
     this.toast("已载入历史请求到快捷标签", "ok");
   }
 
@@ -3476,18 +3739,147 @@ class PulseStore {
     try {
       await api.deleteHistoryItem(id);
       this.history = this.history.filter((h) => h.id !== id);
+      this.historyTotal = Math.max(0, this.historyTotal - 1);
     } catch (e) {
       this.toast(errorText(e), "err");
     }
   }
 
+  /** 按当前筛选清空历史（无筛选条件等价于清空当前项目全部历史）。 */
   async clearHistory() {
     if (!this.activeProjectId) return;
     try {
-      await api.clearHistory(this.activeProjectId);
-      this.history = [];
+      const n = await api.clearHistoryFiltered({ projectId: this.activeProjectId, ...this.historyQueryFilter() });
+      await this.loadHistoryPage(true);
+      this.toast(`已清空 ${n} 条历史记录`, "ok");
     } catch (e) {
       this.toast(errorText(e), "err");
+    }
+  }
+
+  // ---- favorites ----
+
+  async loadFavorites() {
+    if (!this.activeProjectId) {
+      this.favorites = [];
+      return;
+    }
+    try {
+      this.favorites = await api.listFavorites(this.activeProjectId);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async saveFavorite(input: Partial<Favorite> & { projectId: string }): Promise<Favorite | null> {
+    try {
+      const now = Date.now();
+      const payload: Favorite = {
+        id: input.id ?? "",
+        projectId: input.projectId,
+        kind: input.kind ?? "request",
+        refId: input.refId ?? "",
+        name: (input.name ?? "").trim(),
+        groupName: (input.groupName ?? "默认").trim() || "默认",
+        method: (input.method ?? "").toUpperCase(),
+        url: input.url ?? "",
+        payloadJson: input.payloadJson ?? "",
+        note: input.note ?? "",
+        createdAt: input.createdAt ?? 0,
+        updatedAt: now,
+      };
+      const saved = await api.saveFavorite(payload);
+      const exists = this.favorites.some((f) => f.id === saved.id);
+      this.favorites = exists ? this.favorites.map((f) => (f.id === saved.id ? saved : f)) : [saved, ...this.favorites];
+      return saved;
+    } catch (e) {
+      this.toast("保存收藏失败：" + errorText(e), "err");
+      return null;
+    }
+  }
+
+  async deleteFavorite(id: string) {
+    try {
+      await api.deleteFavorite(id);
+      this.favorites = this.favorites.filter((f) => f.id !== id);
+    } catch (e) {
+      this.toast(errorText(e), "err");
+    }
+  }
+
+  /** 收藏一条历史记录（保存请求快照，历史被清理后仍可复用）。 */
+  async favoriteHistory(item: HistoryItem) {
+    if (!this.activeProjectId) return;
+    const payloadJson = JSON.stringify({ name: item.name || item.url, request: item.request, baseUrlOverride: "" });
+    const saved = await this.saveFavorite({
+      projectId: this.activeProjectId,
+      kind: "request",
+      refId: item.id,
+      name: item.name?.trim() || item.url,
+      groupName: "默认",
+      method: item.method,
+      url: item.url,
+      payloadJson,
+      note: "",
+    });
+    if (saved) this.toast("已收藏到「默认」分组", "ok");
+  }
+
+  /** 收藏当前正在编辑的请求。 */
+  async favoriteCurrentRequest(groupName = "默认") {
+    const payload = this.snapshotPayload();
+    if (!payload || !this.activeProjectId) return;
+    const name = this.draft?.name?.trim() || "快捷请求";
+    const request: HistoryRequest = {
+      method: payload.method,
+      url: payload.url,
+      headers: payload.headers,
+      auth: payload.auth,
+      bodyType: payload.bodyType,
+      bodyRawLang: payload.bodyRawLang ?? "",
+      body: payload.body,
+      bodyFields: payload.bodyFields ?? [],
+      bodyFile: payload.bodyFile ?? "",
+      graphqlVariables: payload.graphqlVariables ?? "",
+    };
+    const payloadJson = JSON.stringify({ name, request, baseUrlOverride: payload.baseUrlOverride ?? "" });
+    const saved = await this.saveFavorite({
+      projectId: this.activeProjectId,
+      kind: "request",
+      name,
+      groupName,
+      method: payload.method,
+      url: payload.url,
+      payloadJson,
+    });
+    if (saved) this.toast(`已收藏到「${saved.groupName}」`, "ok");
+  }
+
+  async openFavorite(fav: Favorite) {
+    if (fav.kind === "interface") {
+      const spec = this.interfaces.find((i) => i.id === fav.refId);
+      if (spec) this.openInterfaceTab(spec, "run");
+      else this.toast("收藏的接口已不存在", "err");
+      return;
+    }
+    if (fav.kind === "case" && fav.refId) {
+      await this.openCaseTabById(fav.refId);
+      return;
+    }
+    if (!fav.payloadJson) {
+      this.toast("该收藏没有可载入的请求快照", "err");
+      return;
+    }
+    try {
+      const snap = JSON.parse(fav.payloadJson) as { name?: string; request?: HistoryRequest; baseUrlOverride?: string };
+      if (!snap.request) throw new Error("缺少请求快照");
+      await this.openSnapshotAsQuick(snap.name || fav.name || "收藏请求", snap.request, fav.createdAt || Date.now());
+      if (snap.baseUrlOverride && this.draft) {
+        this.draft.designParams.baseUrlOverride = snap.baseUrlOverride;
+      }
+      this.toast("已从收藏载入请求", "ok");
+    } catch (e) {
+      this.toast("载入收藏失败：" + errorText(e), "err");
     }
   }
 
@@ -3545,15 +3937,19 @@ class PulseStore {
     return res;
   }
 
-  /** 导出当前项目为指定格式（openapi / postman / markdown / html），返回写入的文件路径。 */
-  async saveExport(format: string, targetPath: string): Promise<string | null> {
+  /** 导出当前项目（或指定目录 / 接口）为指定格式，返回写入的文件路径。 */
+  async saveExport(
+    format: string,
+    targetPath: string,
+    scope?: { folderId?: string | null; interfaceIds?: string[] | null },
+  ): Promise<string | null> {
     const pid = this.activeProjectId;
     if (!pid) {
       this.toast("请先选择项目", "err");
       return null;
     }
     try {
-      const out = await api.exportData(pid, format, targetPath);
+      const out = await api.exportData(pid, format, targetPath, scope);
       this.toast(`已导出到 ${out}`, "ok");
       return out;
     } catch (e) {
@@ -3626,7 +4022,7 @@ class PulseStore {
 
   // ===================== .pulse import / export =====================
 
-  async exportProject() {
+  async exportProject(options?: { includeSecrets?: boolean; password?: string }) {
     const p = this.activeProject;
     if (!p) return;
     try {
@@ -3635,14 +4031,14 @@ class PulseStore {
         filters: [{ name: "Pulse 项目", extensions: ["pulse"] }],
       });
       if (!path) return;
-      const out = await api.exportPulse(p.id, path);
+      const out = await api.exportPulse(p.id, path, options?.password ?? null, options?.includeSecrets ?? false);
       this.toast(`已导出 ${out.split(/[\\/]/).pop()}`, "ok");
     } catch (e) {
       this.toast("导出失败：" + errorText(e), "err");
     }
   }
 
-  async importProject() {
+  async importProject(password?: string) {
     try {
       const picked = await open({
         multiple: false,
@@ -3650,7 +4046,7 @@ class PulseStore {
       });
       if (!picked || Array.isArray(picked)) return;
       await this.saveDraft();
-      const project = await api.importPulse(picked);
+      const project = await api.importPulse(picked, password ?? null);
       await this.reloadProjects();
       await this.selectProject(project.id);
       this.toast(`已导入项目「${project.name}」`, "ok");

@@ -328,6 +328,12 @@
   .grp-time { color: #fbbf24; }
   .grp-text { color: #34d399; }
   .grp-ops { color: #fb7185; }
+  /* 亮色主题：工具分组图标的霓虹色改为深色阶，避免浅底低对比 */
+  :global([data-theme="light"]) .grp-encode { color: #0369a1; }
+  :global([data-theme="light"]) .grp-crypto { color: #7e22ce; }
+  :global([data-theme="light"]) .grp-time { color: #b45309; }
+  :global([data-theme="light"]) .grp-text { color: #047857; }
+  :global([data-theme="light"]) .grp-ops { color: #be123c; }
 
   .tk-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -384,8 +390,8 @@
   .role-backend { background: rgba(56, 189, 248, 0.12); color: #38bdf8; }
   .role-frontend { background: rgba(52, 211, 153, 0.12); color: #10b981; }
   .role-ops { background: rgba(251, 191, 36, 0.12); color: #d97706; }
-  :global(html[data-theme="light"]) .role-backend { color: #0284c7; }
-  :global(html[data-theme="light"]) .role-frontend { color: #059669; }
+  :global(html[data-theme="light"]) .role-backend { color: #0369a1; }
+  :global(html[data-theme="light"]) .role-frontend { color: #047857; }
   :global(html[data-theme="light"]) .role-ops { color: #b45309; }
 
   .tk-head-desc {

@@ -81,10 +81,13 @@
     return "none";
   });
 
-  const previewTabLabel = $derived.by(() => {
-    if (bodyKind === "preview") return "预览";
-    return "预览";
-  });
+  const previewTabLabel = $derived("预览");
+  // P2-2：按响应类型与内容降噪 —— JSON/纯文本不再重复展示「预览」，空 Cookies / 空 Console 不占页签
+  const showPreviewTab = $derived(
+    bodyKind === "preview" || bodyKind === "html" || bodyKind === "xml" || bodyKind === "binary",
+  );
+  const showCookiesTab = $derived((res?.responseCookies?.length ?? 0) > 0);
+  const showConsoleTab = $derived((res?.consoleLogs?.length ?? 0) > 0);
 
   $effect(() => {
     if (app.response?.requestId) {
@@ -240,6 +243,20 @@
   async function copyFinalUrl() {
     if (!res) return;
     if (await copyText(res.finalUrl)) app.toast("已复制最终请求地址", "ok");
+    else app.toast("复制失败：剪贴板不可用", "err");
+  }
+
+  async function copyRequestBody() {
+    if (!res) return;
+    if (res.requestBodyBinary) {
+      app.toast("二进制请求体不支持复制文本", "err");
+      return;
+    }
+    if (!res.requestBody) {
+      app.toast("本次请求没有请求体", "err");
+      return;
+    }
+    if (await copyText(res.requestBody)) app.toast(res.requestBodyTruncated ? "已复制请求体（截断内容）" : "已复制请求体", "ok");
     else app.toast("复制失败：剪贴板不可用", "err");
   }
 
@@ -416,27 +433,33 @@
       <button role="tab" aria-selected={tab === "body"} class={["tab", { active: tab === "body" }]} onclick={() => (tab = "body")}>
         Body
       </button>
-      <button role="tab" aria-selected={tab === "preview"} class={["tab", { active: tab === "preview" }]} onclick={() => (tab = "preview")}>
-        {previewTabLabel}
-      </button>
+      {#if showPreviewTab}
+        <button role="tab" aria-selected={tab === "preview"} class={["tab", { active: tab === "preview" }]} onclick={() => (tab = "preview")}>
+          {previewTabLabel}
+        </button>
+      {/if}
       <button role="tab" aria-selected={tab === "raw"} class={["tab", { active: tab === "raw" }]} onclick={() => (tab = "raw")}>
         原始
       </button>
       <button role="tab" aria-selected={tab === "headers"} class={["tab", { active: tab === "headers" }]} onclick={() => (tab = "headers")}>
         响应头<span class="pill">{res.headers.length}</span>
       </button>
-      <button role="tab" aria-selected={tab === "cookies"} class={["tab", { active: tab === "cookies" }]} onclick={() => (tab = "cookies")}>
-        Cookies<span class="pill">{res.responseCookies.length}</span>
-      </button>
+      {#if showCookiesTab}
+        <button role="tab" aria-selected={tab === "cookies"} class={["tab", { active: tab === "cookies" }]} onclick={() => (tab = "cookies")}>
+          Cookies<span class="pill">{res.responseCookies.length}</span>
+        </button>
+      {/if}
       <button role="tab" aria-selected={tab === "request"} class={["tab", { active: tab === "request" }]} onclick={() => (tab = "request")}>
         实际请求<span class="pill">{res.requestHeaders.length}</span>
       </button>
       <button role="tab" aria-selected={tab === "check"} class={["tab", { active: tab === "check" }]} onclick={() => (tab = "check")} title="用数据模型的 JSON Schema 校验当前响应">
         校验{#if checkResult}<span class="pill">{checkResult.issues.length}</span>{/if}
       </button>
-      <button role="tab" aria-selected={tab === "console"} class={["tab", { active: tab === "console" }]} onclick={() => (tab = "console")} title="前后置脚本的 console 输出">
-        Console<span class="pill">{res.consoleLogs.length}</span>
-      </button>
+      {#if showConsoleTab}
+        <button role="tab" aria-selected={tab === "console"} class={["tab", { active: tab === "console" }]} onclick={() => (tab = "console")} title="前后置脚本的 console 输出">
+          Console<span class="pill">{res.consoleLogs.length}</span>
+        </button>
+      {/if}
     </div>
   {/if}
 
@@ -712,13 +735,28 @@
         </div>
       {:else}
         <div class="headers-view">
-          <div class="sub-title first">实际发送的请求头（{res.requestHeaders.length}）</div>
+          <div class="sub-title first">实际请求地址</div>
+          <div class="final-url mono selectable">{res.requestUrl || res.finalUrl}</div>
+          {#if res.finalUrl && res.requestUrl && res.finalUrl !== res.requestUrl}
+            <div class="sub-title">重定向后最终地址</div>
+            <div class="final-url mono selectable">{res.finalUrl}</div>
+          {/if}
+          <div class="sub-title">实际发送的请求体{res.requestBodySize > 0 ? `（${fmtBytes(res.requestBodySize)}）` : ""}</div>
+          {#if res.requestBodyBinary}
+            <div class="final-url mono req-empty">（二进制请求体，{fmtBytes(res.requestBodySize)}，不显示内容）</div>
+          {:else if res.requestBody}
+            <pre class="req-body mono selectable">{res.requestBody}</pre>
+            {#if res.requestBodyTruncated}
+              <div class="req-note">请求体较大，仅显示前 {fmtBytes(res.requestBody.length)}（共 {fmtBytes(res.requestBodySize)}）</div>
+            {/if}
+          {:else}
+            <div class="final-url mono req-empty">（无请求体）</div>
+          {/if}
+          <div class="sub-title">实际发送的请求头（{res.requestHeaders.length}）</div>
           <div class="hrow head-row"><span>Header</span><span>Value</span></div>
           {#each res.requestHeaders as h (h.key + "|" + h.value)}
             <div class="hrow"><span class="mono hk">{h.key}</span><span class="mono hv selectable">{h.value}</span></div>
           {/each}
-          <div class="sub-title">最终请求地址</div>
-          <div class="final-url mono selectable">{res.finalUrl}</div>
           <div class="sub-title">请求体大小</div>
           <div class="final-url mono num">{fmtBytes(res.requestSizeBytes)}</div>
           {#if res.unresolved.length > 0}
@@ -726,6 +764,7 @@
             <div class="final-url mono">{res.unresolved.join("、")}</div>
           {/if}
           <div class="headers-actions">
+            <button class="btn btn-sm btn-ghost" onclick={copyRequestBody} disabled={res.requestBodyBinary || !res.requestBody}><Icon name="copy" size={12} /> 复制请求体</button>
             <button class="btn btn-sm btn-ghost" onclick={copyRequestHeaders}><Icon name="copy" size={12} /> 复制请求头</button>
             <button class="btn btn-sm btn-ghost" onclick={copyFinalUrl}><Icon name="link" size={12} /> 复制最终 URL</button>
           </div>
@@ -1586,6 +1625,30 @@
     color: var(--syn-cyan-soft);
     word-break: break-all;
     user-select: text;
+  }
+  .req-body {
+    margin: 0;
+    padding: 9px 10px;
+    max-height: 260px;
+    overflow: auto;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-1);
+    font-size: var(--text-sm);
+    line-height: 1.55;
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+  .req-empty {
+    color: var(--text-faint);
+    font-size: var(--text-sm);
+  }
+  .req-note {
+    margin: 6px 8px 0;
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
   }
   .headers-actions {
     display: flex;

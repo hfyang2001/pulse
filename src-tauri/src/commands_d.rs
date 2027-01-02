@@ -224,3 +224,9 @@ pub fn get_mock_status() -> PulseResult<MockServerStatus> {
 pub fn list_mock_logs(limit: Option<u32>) -> PulseResult<Vec<MockLogEntry>> {
     mock::logs(limit.unwrap_or(100))
 }
+
+/// 预览 Mock 响应体：按规则的生成模式连续产出 count 份样本（不消耗真实流水号）。
+#[tauri::command]
+pub fn preview_mock_rule(rule: MockRule, count: Option<u32>) -> PulseResult<Vec<String>> {
+    Ok(mock::preview_rule(&rule, count.unwrap_or(3)))
+}

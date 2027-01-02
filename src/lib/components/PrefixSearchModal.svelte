@@ -467,6 +467,10 @@
   .pr-ch.sidecar {
     color: #f472b6;
   }
+  /* 亮色主题：通道标识改用深色阶，避免浅底低对比 */
+  :global([data-theme="light"]) .pr-ch.gateway { color: #0369a1; }
+  :global([data-theme="light"]) .pr-ch.direct { color: #047857; }
+  :global([data-theme="light"]) .pr-ch.sidecar { color: #be123c; }
   .pr-svc {
     font-size: 12.5px;
     font-weight: 600;

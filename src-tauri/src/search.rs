@@ -336,13 +336,13 @@ mod tests {
             KV::pair("pageSize", "50"),
             KV::pair("page", "1"),
             KV::pair("emptyVal", ""),
-            KV { key: "pageToken".into(), value: "abc".into(), description: String::new(), enabled: false },
-            KV { key: "   ".into(), value: "blank".into(), description: String::new(), enabled: true },
+            KV { key: "pageToken".into(), value: "abc".into(), description: String::new(), enabled: false, secret: false },
+            KV { key: "   ".into(), value: "blank".into(), description: String::new(), enabled: true, secret: false },
         ];
         s.headers = vec![
             KV::pair("X-Trace-Id", "trace-1"),
             KV::pair("X-Trace-Extra", "ignored-second"),
-            KV { key: "X-Debug-Off".into(), value: "1".into(), description: String::new(), enabled: false },
+            KV { key: "X-Debug-Off".into(), value: "1".into(), description: String::new(), enabled: false, secret: false },
         ];
         insert(&conn, &s);
 

@@ -173,10 +173,10 @@
     align-items: center;
   }
   .ng-status.ok .ng-st-icon {
-    color: var(--success, #16a34a);
+    color: var(--ok);
   }
   .ng-status.warn .ng-st-icon {
-    color: #d97706;
+    color: var(--warn);
   }
   .ng-st-main {
     flex: 1;

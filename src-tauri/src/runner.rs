@@ -416,7 +416,7 @@ async fn execute_target(
         payload.temp_vars = merged_temp;
     }
 
-    let (settings, scripts, mut env_vars, mut global_vars, mut vars_map) = {
+    let (settings, (pre_source, post_source), mut env_vars, mut global_vars, mut vars_map) = {
         let conn = match lock_db(state) {
             Ok(c) => c,
             Err(e) => return out.fail(e.to_string()),
@@ -425,10 +425,13 @@ async fn execute_target(
             Ok(s) => s,
             Err(e) => return out.fail(e.to_string()),
         };
-        let scripts: script::InterfaceScripts = match script::get_scripts(&conn, interface_id) {
+        // 脚本继承：公共脚本库 → 目录脚本（根→当前目录）→ 接口自身脚本
+        let (pre_source, post_source) = match script::effective_scripts(&conn, interface_id) {
             Ok(s) => s,
             Err(e) => return out.fail(format!("读取接口脚本失败：{e}")),
         };
+        // 目录鉴权继承：Auth 为 inherit 时向上找最近目录配置的 Auth
+        crate::folder_cfg::apply_folder_auth(&conn, spec.folder_id.as_deref(), &mut payload.auth);
         let env_vars: HashMap<String, String> = vars::merged_env_vars(&conn, Some(&project_id), env_id);
         let global_vars: HashMap<String, String> = match vars::list_variables(&conn, &project_id) {
             Ok(list) => list
@@ -452,7 +455,7 @@ async fn execute_target(
         if let Err(e) = vars::apply_common_params(&conn, &project_id, &mut payload) {
             return out.fail(format!("合并项目公共参数失败：{e}"));
         }
-        (settings, scripts, env_vars, global_vars, vars_map)
+        (settings, (pre_source, post_source), env_vars, global_vars, vars_map)
     };
     out.request_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
 
@@ -473,13 +476,7 @@ async fn execute_target(
         }
     };
 
-    // ---------- 前置/后置脚本（前置拼接项目公共脚本库） ----------
-    let common_source = match lock_db(state).and_then(|conn| testing::common_scripts_source(&conn, &project_id)) {
-        Ok(s) => s,
-        Err(e) => return out.fail(format!("读取公共脚本失败：{e}")),
-    };
-    let pre_source = compose_script_source(&common_source, &scripts.pre_script);
-    let post_source = compose_script_source(&common_source, &scripts.post_script);
+    // ---------- 前置/后置脚本（已包含公共脚本库 + 目录继承 + 接口自身脚本） ----------
     if !pre_source.trim().is_empty() {
         let ctx = ScriptContext {
             stage: "pre".into(),
@@ -518,6 +515,8 @@ async fn execute_target(
     effective.timeout_ms = Some(resolved.timeout_ms);
     effective.follow_redirects = Some(resolved.follow_redirects);
     effective.ssl_verify = Some(resolved.ssl_verify);
+    // 兼容带注释的 JSON：测试计划 / 用例执行同样在发送前移除 JSON 注释
+    http::apply_json_comment_compat(&mut effective, settings.json_comments);
     let mut extra_unresolved: Vec<String> = Vec::new();
     if effective.auth.kind == "oauth2" {
         match crate::auth::oauth2_access_token(&client, &state.oauth_tokens, &effective.auth, &vars_map, env_id)
@@ -987,7 +986,272 @@ fn outcome_to_detail(outcome: ExecOutcome, seq: i64) -> RunItemDetail {
     }
 }
 
+// ===================== P1-4 场景步骤解析与控制流 =====================
+
+/// 解析场景步骤引用的目标：用例（支持步骤级绑定变体）或接口基础请求。
+fn resolve_scenario_step_target(conn: &Connection, step: &ScenarioStep, project_id: &str) -> PulseResult<PlanTarget> {
+    let ref_id = step.ref_id.trim();
+    if step.kind == "case" {
+        let c = cases::get_case(conn, ref_id)?;
+        if c.project_id != project_id {
+            return Err(PulseError::BadInput("场景步骤引用的用例不属于当前项目".into()));
+        }
+        let variant = if step.variant_id.trim().is_empty() {
+            None
+        } else {
+            let vid = step.variant_id.trim();
+            match c.variants.iter().find(|v| v.id == vid).cloned() {
+                Some(v) => Some(v),
+                None => {
+                    return Err(PulseError::BadInput(format!(
+                        "步骤「{}」引用的用例变体不存在（{vid}）",
+                        step_display_name(step)
+                    )))
+                }
+            }
+        };
+        Ok(PlanTarget { interface_id: c.interface_id.clone(), case: Some(c), variant })
+    } else if step.kind == "interface" {
+        let spec = db::get_interface(conn, ref_id)?;
+        if spec.project_id != project_id {
+            return Err(PulseError::BadInput("场景步骤引用的接口不属于当前项目".into()));
+        }
+        Ok(PlanTarget { interface_id: spec.id.clone(), case: None, variant: None })
+    } else {
+        Err(PulseError::BadInput(format!("场景步骤类型无效：{}", step.kind)))
+    }
+}
+
+fn step_display_name(step: &ScenarioStep) -> String {
+    if step.name.trim().is_empty() {
+        step.ref_id.trim().to_string()
+    } else {
+        step.name.trim().to_string()
+    }
+}
+
+/// 估算单个步骤在一次数据行中的执行次数（用于进度条总步数；动态 ForEach 长度未知时按 1 估）。
+fn estimate_step_repeat(step: &ScenarioStep) -> usize {
+    if !step.for_each.trim().is_empty() {
+        let t = step.for_each.trim();
+        if t.starts_with('[') {
+            if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(t) {
+                return arr.len().clamp(1, 500);
+            }
+        }
+        1
+    } else if step.loop_count > 1 {
+        step.loop_count.min(100) as usize
+    } else {
+        1
+    }
+}
+
+/// 把条件 / ForEach 表达式里的 `{{变量}}` 替换为临时变量（找不到时替换为空字符串）。
+fn render_scenario_expr(expr: &str, vars: &HashMap<String, String>) -> String {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").unwrap());
+    RE.replace_all(expr, |caps: &regex::Captures| {
+        let name = caps[1].trim();
+        vars.get(name).cloned().unwrap_or_default()
+    })
+    .into_owned()
+}
+
+/// 顶层（忽略引号与括号内部）按 `sep` 切分逻辑表达式。
+fn split_scenario_logical<'a>(text: &'a str, sep: &str) -> Vec<&'a str> {
+    let bytes = text.as_bytes();
+    let sep_b = sep.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut depth = 0i32;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b')' {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        if depth == 0 && i + sep_b.len() <= bytes.len() && &bytes[i..i + sep_b.len()] == sep_b {
+            parts.push(&text[start..i]);
+            i += sep_b.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// 找到第一个比较运算符（忽略引号内部；>= <= == != 优先于 > <）。
+fn find_scenario_compare(text: &str) -> Option<(usize, &'static str)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        let next = if i + 1 < bytes.len() { Some(bytes[i + 1]) } else { None };
+        match (c, next) {
+            (b'>', Some(b'=')) => return Some((i, ">=")),
+            (b'<', Some(b'=')) => return Some((i, "<=")),
+            (b'=', Some(b'=')) => return Some((i, "==")),
+            (b'!', Some(b'=')) => return Some((i, "!=")),
+            (b'>', _) => return Some((i, ">")),
+            (b'<', _) => return Some((i, "<")),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 求值操作数：带引号按字面量；否则若存在同名变量则取变量值；再否则按字面量。
+fn scenario_operand(raw: &str, vars: &HashMap<String, String>) -> String {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        return t[1..t.len() - 1].to_string();
+    }
+    if let Some(v) = vars.get(t) {
+        return v.clone();
+    }
+    t.to_string()
+}
+
+fn eval_scenario_atom(text: &str, vars: &HashMap<String, String>) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix('!') {
+        if !rest.trim_start().starts_with('=') {
+            return !eval_scenario_atom(rest.trim(), vars);
+        }
+    }
+    // 外层括号去壳（仅当整体被一对括号包住时）
+    if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+        let inner = &t[1..t.len() - 1];
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            let _ = idx;
+        }
+        if wraps && depth == 0 {
+            return eval_scenario_or(inner.trim(), vars);
+        }
+    }
+    if let Some((pos, op)) = find_scenario_compare(t) {
+        let l = scenario_operand(&t[..pos], vars);
+        let r = scenario_operand(&t[pos + op.len()..], vars);
+        return match op {
+            "==" => l == r,
+            "!=" => l != r,
+            ">" | "<" | ">=" | "<=" => {
+                if let (Ok(a), Ok(b)) = (l.trim().parse::<f64>(), r.trim().parse::<f64>()) {
+                    match op {
+                        ">" => a > b,
+                        "<" => a < b,
+                        ">=" => a >= b,
+                        _ => a <= b,
+                    }
+                } else {
+                    match op {
+                        ">" => l > r,
+                        "<" => l < r,
+                        ">=" => l >= r,
+                        _ => l <= r,
+                    }
+                }
+            }
+            _ => false,
+        };
+    }
+    if let Some(pos) = t.find(" contains ") {
+        let l = scenario_operand(&t[..pos], vars);
+        let r = scenario_operand(&t[pos + " contains ".len()..], vars);
+        return l.contains(&r);
+    }
+    // 单值真值判断：空 / false / 0 / null / undefined 视为假
+    let v = scenario_operand(t, vars);
+    let lower = v.trim().to_ascii_lowercase();
+    !(lower.is_empty() || lower == "false" || lower == "0" || lower == "null" || lower == "undefined")
+}
+
+fn eval_scenario_and(text: &str, vars: &HashMap<String, String>) -> bool {
+    let parts = split_scenario_logical(text, "&&");
+    if parts.len() > 1 {
+        parts.iter().all(|p| eval_scenario_atom(p.trim(), vars))
+    } else {
+        eval_scenario_atom(text, vars)
+    }
+}
+
+fn eval_scenario_or(text: &str, vars: &HashMap<String, String>) -> bool {
+    let parts = split_scenario_logical(text, "||");
+    if parts.len() > 1 {
+        parts.iter().any(|p| eval_scenario_and(p.trim(), vars))
+    } else {
+        eval_scenario_and(text, vars)
+    }
+}
+
+/// 求值场景步骤执行条件：空表达式视为成立；支持 `== != > < >= <= contains`、`&& || !` 与括号。
+/// 变量既可用 `{{var}}` 也可直接写变量名；比较时两侧若都能解析为数字则按数值比较。
+pub fn eval_scenario_condition(expr: &str, vars: &HashMap<String, String>) -> bool {
+    let rendered = render_scenario_expr(expr.trim(), vars);
+    let t = rendered.trim();
+    if t.is_empty() {
+        return true;
+    }
+    eval_scenario_or(t, vars)
+}
+
 /// 运行测试场景：按步骤顺序执行，步骤间共享临时变量（提取与脚本 pm.variables.set）。
+/// 每个步骤支持条件执行（condition）、循环次数（loopCount）与 ForEach 遍历（for_each）。
 /// env_id / dataset_id 为 Some（包括空串，表示显式不使用）时覆盖场景默认值；None 时回退场景默认值。
 pub async fn run_scenario(
     state: &AppState,
@@ -1032,28 +1296,14 @@ pub async fn run_scenario(
     if enabled_steps.is_empty() {
         return Err(PulseError::BadInput("场景没有启用的步骤".into()));
     }
-    let mut targets: Vec<PlanTarget> = Vec::new();
+    // 先校验步骤引用与变体存在（在真正执行前尽早报错），并估算进度总数
     {
         let conn = lock_db(state)?;
         for step in &enabled_steps {
-            let ref_id = step.ref_id.trim();
-            if step.kind == "case" {
-                let c = cases::get_case(&conn, ref_id)?;
-                if c.project_id != project_id {
-                    return Err(PulseError::BadInput("场景步骤引用的用例不属于当前项目".into()));
-                }
-                targets.push(PlanTarget { interface_id: c.interface_id.clone(), case: Some(c), variant: None });
-            } else if step.kind == "interface" {
-                let spec = db::get_interface(&conn, ref_id)?;
-                if spec.project_id != project_id {
-                    return Err(PulseError::BadInput("场景步骤引用的接口不属于当前项目".into()));
-                }
-                targets.push(PlanTarget { interface_id: spec.id.clone(), case: None, variant: None });
-            } else {
-                return Err(PulseError::BadInput(format!("场景步骤类型无效：{}", step.kind)));
-            }
+            resolve_scenario_step_target(&conn, step, &project_id)?;
         }
     }
+    let per_row_estimate: usize = enabled_steps.iter().map(|s| estimate_step_repeat(s)).sum::<usize>().max(1);
 
     let dataset_rows: Option<Vec<HashMap<String, String>>> = match &dataset {
         Some(ds) => {
@@ -1069,7 +1319,7 @@ pub async fn run_scenario(
         None => None,
     };
     let iterations: Vec<HashMap<String, String>> = dataset_rows.unwrap_or_else(|| vec![HashMap::new()]);
-    let planned_total = iterations.len() * targets.len();
+    let planned_total = iterations.len() * per_row_estimate;
     let started_all = Instant::now();
     let done_count = Arc::new(AtomicUsize::new(0));
     let env_owned = env.clone();
@@ -1078,30 +1328,112 @@ pub async fn run_scenario(
 
     'rows: for row in iterations {
         let shared: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(row));
-        for target in &targets {
-            seq += 1;
-            let outcome = execute_target(
-                state,
-                &target.interface_id,
-                target.case.as_ref(),
-                target.variant.as_ref(),
-                env_owned.as_deref(),
-                Some(shared.clone()),
-            )
-            .await;
-            let detail = outcome_to_detail(outcome, seq as i64);
-            let failed = !detail.ok;
-            let done = done_count.fetch_add(1, Ordering::SeqCst) + 1;
-            if let Some(handle) = app {
-                let _ = handle.emit(
-                    "pulse://run-progress",
-                    RunProgressEvent { done, total: planned_total, item: detail.clone() },
-                );
+        for step in &enabled_steps {
+            // 1) 条件执行：条件不满足则跳过本步骤
+            if !step.condition.trim().is_empty() {
+                let snapshot = shared.lock().map(|g| g.clone()).unwrap_or_default();
+                if !eval_scenario_condition(&step.condition, &snapshot) {
+                    continue;
+                }
             }
-            items.push(detail);
-            if failed && scenario.stop_on_failure {
-                // 失败即停：中止当前数据行剩余步骤；若还有下一行数据则继续下一行
-                continue 'rows;
+            // 2) 构造重复上下文：ForEach 优先，其次 loopCount；都没有则执行一次
+            let contexts: Vec<HashMap<String, String>> = if !step.for_each.trim().is_empty() {
+                let snapshot = shared.lock().map(|g| g.clone()).unwrap_or_default();
+                let rendered = render_scenario_expr(step.for_each.trim(), &snapshot);
+                let parsed: serde_json::Value = serde_json::from_str(rendered.trim()).map_err(|_| {
+                    PulseError::BadInput(format!(
+                        "步骤「{}」的 ForEach 数据不是合法 JSON 数组",
+                        step_display_name(step)
+                    ))
+                })?;
+                let arr = parsed.as_array().ok_or_else(|| {
+                    PulseError::BadInput(format!(
+                        "步骤「{}」的 ForEach 数据必须是 JSON 数组",
+                        step_display_name(step)
+                    ))
+                })?;
+                if arr.len() > 500 {
+                    return Err(PulseError::BadInput("ForEach 数组最多支持 500 个元素".into()));
+                }
+                let item_key = if step.item_var.trim().is_empty() { "item".to_string() } else { step.item_var.trim().to_string() };
+                let index_key = if step.index_var.trim().is_empty() { "index".to_string() } else { step.index_var.trim().to_string() };
+                arr.iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let mut ctx = HashMap::new();
+                        ctx.insert(
+                            item_key.clone(),
+                            match item {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            },
+                        );
+                        ctx.insert(index_key.clone(), idx.to_string());
+                        ctx
+                    })
+                    .collect()
+            } else if step.loop_count > 1 {
+                let index_key = if step.index_var.trim().is_empty() { "index".to_string() } else { step.index_var.trim().to_string() };
+                let count = step.loop_count.min(100) as usize;
+                (0..count)
+                    .map(|idx| {
+                        let mut ctx = HashMap::new();
+                        ctx.insert(index_key.clone(), idx.to_string());
+                        ctx
+                    })
+                    .collect()
+            } else {
+                vec![HashMap::new()]
+            };
+            for ctx in contexts {
+                // 3) 注入本步骤上下文变量（记录旧值，执行后恢复，避免污染后续步骤）
+                let saved: Vec<(String, Option<String>)> = if ctx.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    ctx.iter().map(|(k, v)| (k.clone(), g.insert(k.clone(), v.clone()))).collect()
+                };
+                let target = {
+                    let conn = lock_db(state)?;
+                    resolve_scenario_step_target(&conn, step, &project_id)?
+                };
+                seq += 1;
+                let outcome = execute_target(
+                    state,
+                    &target.interface_id,
+                    target.case.as_ref(),
+                    target.variant.as_ref(),
+                    env_owned.as_deref(),
+                    Some(shared.clone()),
+                )
+                .await;
+                let detail = outcome_to_detail(outcome, seq as i64);
+                let failed = !detail.ok;
+                if !saved.is_empty() {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    for (k, old) in saved {
+                        match old {
+                            Some(v) => {
+                                g.insert(k, v);
+                            }
+                            None => {
+                                g.remove(&k);
+                            }
+                        }
+                    }
+                }
+                let done = done_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(handle) = app {
+                    let _ = handle.emit(
+                        "pulse://run-progress",
+                        RunProgressEvent { done, total: planned_total.max(done), item: detail.clone() },
+                    );
+                }
+                items.push(detail);
+                if failed && scenario.stop_on_failure {
+                    // 失败即停：中止当前数据行剩余步骤；若还有下一行数据则继续下一行
+                    continue 'rows;
+                }
             }
         }
     }
@@ -2017,7 +2349,7 @@ mod tests {
             interface_id: spec.id.clone(),
             name: "query覆盖".into(),
             request_override: RequestOverride {
-                params: vec![KV::pair("q", "2"), KV { key: "off".into(), value: "x".into(), enabled: false, description: String::new() }],
+                params: vec![KV::pair("q", "2"), KV { key: "off".into(), value: "x".into(), enabled: false, description: String::new(), secret: false }],
                 ..Default::default()
             },
             ..Default::default()
@@ -2055,5 +2387,33 @@ mod tests {
         assert_eq!(both.len(), 1);
         push_case_plan_targets(&mut both, &all_cases[0], &["比亚迪".to_string()], &["负向".to_string()]);
         assert_eq!(both.len(), 1, "category mismatch must be excluded");
+    }
+
+    #[test]
+    fn scenario_condition_expression_supports_vars_compare_logic() {
+        let mut vars = HashMap::new();
+        vars.insert("status".into(), "200".into());
+        vars.insert("code".into(), "0".into());
+        vars.insert("msg".into(), "order created ok".into());
+        vars.insert("items".into(), r#"[{"id":1},{"id":2}]"#.into());
+        vars.insert("flag".into(), "true".into());
+        vars.insert("empty".into(), "".into());
+        assert!(eval_scenario_condition("", &vars));
+        assert!(eval_scenario_condition("{{status}} == 200", &vars));
+        assert!(eval_scenario_condition("status == 200", &vars));
+        assert!(!eval_scenario_condition("status != 200", &vars));
+        assert!(eval_scenario_condition("status >= 200 && code == 0", &vars));
+        assert!(eval_scenario_condition("status == 500 || status == 200", &vars));
+        assert!(!eval_scenario_condition("status == 500 || code == 1", &vars));
+        assert!(eval_scenario_condition("msg contains created", &vars));
+        assert!(eval_scenario_condition("!(status == 500) && flag", &vars));
+        assert!(!eval_scenario_condition("empty", &vars));
+        assert!(!eval_scenario_condition("!flag", &vars));
+        assert!(eval_scenario_condition("{{code}} == 0", &vars));
+        let rendered = render_scenario_expr("{{items}}", &vars);
+        let arr: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(arr.as_array().unwrap().len(), 2);
+        assert!(estimate_step_repeat(&ScenarioStep { for_each: "[1,2,3]".into(), ..Default::default() }) == 3);
+        assert!(estimate_step_repeat(&ScenarioStep { loop_count: 5, ..Default::default() }) == 5);
     }
 }

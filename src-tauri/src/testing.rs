@@ -22,6 +22,7 @@ const MAX_ROWS: usize = 5000;
 // ===================== 模型 =====================
 
 /// 场景步骤：引用一个用例（kind=case）或直接运行接口基础请求（kind=interface）。
+/// P1-4：每个步骤都可附加最简控制流 —— 执行条件（if）、重复次数（loop）、ForEach 遍历，以及步骤级绑定用例变体。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScenarioStep {
@@ -31,6 +32,18 @@ pub struct ScenarioStep {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 执行条件（空 = 总是执行）：支持 `{{var}}` / 变量名 / 字面量；运算符 == != > < >= <= contains，逻辑 && || !
+    pub condition: String,
+    /// 重复执行次数（0/1 = 单次；2..=100 = 循环）
+    pub loop_count: u32,
+    /// ForEach 数据表达式：JSON 数组字面量或 `{{变量}}`（变量值为 JSON 数组）
+    pub for_each: String,
+    /// ForEach 当前项变量名（默认 item）
+    pub item_var: String,
+    /// ForEach / 循环的当前下标变量名（默认 index）
+    pub index_var: String,
+    /// 步骤级绑定用例变体 ID（kind=case 时生效；空 = 默认）
+    pub variant_id: String,
 }
 
 impl Default for ScenarioStep {
@@ -41,6 +54,12 @@ impl Default for ScenarioStep {
             ref_id: String::new(),
             name: String::new(),
             enabled: true,
+            condition: String::new(),
+            loop_count: 0,
+            for_each: String::new(),
+            item_var: String::new(),
+            index_var: String::new(),
+            variant_id: String::new(),
         }
     }
 }
@@ -279,23 +298,52 @@ pub fn save_scenario(conn: &Connection, scenario: Scenario, now: i64) -> PulseRe
         if step_name.chars().count() > MAX_NAME_CHARS {
             return Err(PulseError::BadInput(format!("步骤名称不能超过 {MAX_NAME_CHARS} 个字符")));
         }
+        let mut variant_id = raw.variant_id.trim().to_string();
         if kind == "case" {
             let c = cases::get_case(conn, &ref_id)?;
             if c.project_id != project_id {
                 return Err(PulseError::BadInput("步骤引用的用例不属于当前项目".into()));
+            }
+            // P1-4：步骤级变体绑定必须存在
+            if !variant_id.is_empty() && !c.variants.iter().any(|v| v.id == variant_id) {
+                return Err(PulseError::BadInput(format!("步骤引用的用例变体不存在：{variant_id}")));
             }
         } else {
             let spec = db::get_interface(conn, &ref_id)?;
             if spec.project_id != project_id {
                 return Err(PulseError::BadInput("步骤引用的接口不属于当前项目".into()));
             }
+            variant_id.clear();
         }
+        let condition = raw.condition.trim().to_string();
+        if condition.chars().count() > 500 {
+            return Err(PulseError::BadInput("步骤执行条件不能超过 500 个字符".into()));
+        }
+        let for_each = raw.for_each.trim().to_string();
+        if for_each.chars().count() > 2000 {
+            return Err(PulseError::BadInput("ForEach 表达式不能超过 2000 个字符".into()));
+        }
+        let item_var = raw.item_var.trim().chars().take(60).collect::<String>();
+        let index_var = raw.index_var.trim().chars().take(60).collect::<String>();
+        let loop_count = raw.loop_count.min(100);
         let mut id = raw.id.trim().to_string();
         if id.is_empty() || !seen_ids.insert(id.clone()) {
             id = uuid::Uuid::new_v4().to_string();
             seen_ids.insert(id.clone());
         }
-        steps.push(ScenarioStep { id, kind, ref_id, name: step_name, enabled: raw.enabled });
+        steps.push(ScenarioStep {
+            id,
+            kind,
+            ref_id,
+            name: step_name,
+            enabled: raw.enabled,
+            condition,
+            loop_count,
+            for_each,
+            item_var,
+            index_var,
+            variant_id,
+        });
     }
 
     let id = scenario.id.trim().to_string();
@@ -908,8 +956,8 @@ mod tests {
             name: " 登录流程 ".into(),
             env_id: Some("e1".into()),
             steps: vec![
-                ScenarioStep { id: "s1".into(), kind: "case".into(), ref_id: "c1".into(), name: "登录".into(), enabled: true },
-                ScenarioStep { id: "s2".into(), kind: "interface".into(), ref_id: "i1".into(), name: "".into(), enabled: false },
+                ScenarioStep { id: "s1".into(), kind: "case".into(), ref_id: "c1".into(), name: "登录".into(), enabled: true, ..Default::default() },
+                ScenarioStep { id: "s2".into(), kind: "interface".into(), ref_id: "i1".into(), name: "".into(), enabled: false, ..Default::default() },
             ],
             ..Default::default()
         }

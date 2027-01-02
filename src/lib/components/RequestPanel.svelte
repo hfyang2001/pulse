@@ -10,10 +10,15 @@
   import CodeEditor from "./CodeEditor.svelte";
   import ScriptPanel from "./ScriptPanel.svelte";
   import PrefixSearchModal from "./PrefixSearchModal.svelte";
+  import SchemaAutoGenModal from "./SchemaAutoGenModal.svelte";
   import { requestPathSuffix } from "../prefixSearch";
   import { HEADER_PRESETS } from "../headerPresets";
   import Select from "./Select.svelte";
   import { applyParamsToUrl, expandUrlVars, fmtMs, formatXml, methodSlug, paramsFromUrl } from "../format";
+  import { MOCK_GROUPS } from "../mockData";
+  import { stripJsonComments } from "../jsonFix";
+  import { schemaFromSampleJson } from "../schemaTree";
+  import { exampleJson, loadSchemaGenMode, schemaGenModeDef, type SchemaGenerateMode } from "../schemaExample";
 
   interface Props {
     /** interface（默认，原接口调试）或 case（用例工作台：标题为用例名、含断言提取与参数组页签、支持注入保存按钮） */
@@ -60,7 +65,7 @@
     { key: "Accept", value: "application/json" },
     { key: "Accept", value: "*/*" },
     { key: "Authorization", value: "Bearer {{token}}" },
-    { key: "User-Agent", value: "Pulse/0.1.1" },
+    { key: "User-Agent", value: "Pulse/0.1.2" },
     { key: "X-Request-Id", value: "{{$uuid}}" },
     { key: "Cache-Control", value: "no-cache" },
     { key: "Accept-Language", value: "zh-CN,zh;q=0.9" },
@@ -70,12 +75,19 @@
   const RAW_LANG_OPTIONS = RAW_LANGS.map(([value, label]) => ({ value, label }));
   const AUTH_KIND_OPTIONS = [
     { value: "none", label: "无认证", hint: "不注入凭证" },
+    { value: "inherit", label: "继承目录认证", hint: "沿目录树向上查找目录鉴权" },
     { value: "bearer", label: "Bearer Token", hint: "Authorization 头" },
     { value: "basic", label: "Basic Auth", hint: "用户名 / 密码" },
     { value: "apiKey", label: "API Key", hint: "Header 或 Query" },
     { value: "digest", label: "Digest Auth", hint: "401 挑战重试" },
     { value: "oauth2", label: "OAuth 2.0", hint: "三种授权类型" },
+    { value: "jwt", label: "JWT 自动签发", hint: "HS256 / HS384 / HS512" },
     { value: "hmac", label: "HMAC 签名", hint: "模板签名" },
+  ];
+  const JWT_ALG_OPTIONS = [
+    { value: "HS256", label: "HS256" },
+    { value: "HS384", label: "HS384" },
+    { value: "HS512", label: "HS512" },
   ];
   const APIKEY_IN_OPTIONS = [
     { value: "header", label: "请求头（Header）" },
@@ -101,11 +113,36 @@
   let formatting = $state(false);
   let formatError = $state<string | null>(null);
   let presetOpen = $state(false);
+  // 「动态值」面板与 Body 编辑器实例（用于在光标处插入变量 / 数据生成器 / 固定值 / 自定义表达式）
+  let rawEditor = $state<{ insertAtCursor: (text: string) => void } | undefined>();
+  let dynMenuOpen = $state(false);
+  let dynMenuPos = $state({ left: 0, top: 0 });
+  let dynView = $state<"root" | "vars" | "mock" | "fixed" | "expr">("root");
+  let dynFixedText = $state("");
+  let dynExprText = $state("");
+  // 「自动生成」主按钮 + 下拉（策略持久化在本地存储，设置弹窗复用 SchemaAutoGenModal）
+  let autoGenMenuOpen = $state(false);
+  let autoGenMenuPos = $state({ left: 0, top: 0 });
+  let autoGenModalOpen = $state(false);
+  let autoGenSchema = $state("");
+  let autoGenMode = $state<SchemaGenerateMode>(loadSchemaGenMode());
   let urlFocused = $state(false);
   let suggestIndex = $state(-1);
   let urlInputEl = $state<HTMLInputElement | undefined>();
 
   const draft = $derived(app.draft!);
+  const autoGenModeInfo = $derived(schemaGenModeDef(autoGenMode));
+  const dynViewTitle = $derived(
+    dynView === "vars"
+      ? "读取变量"
+      : dynView === "mock"
+        ? "数据生成器"
+        : dynView === "fixed"
+          ? "固定值"
+          : dynView === "expr"
+            ? "自定义表达式"
+            : "",
+  );
   const redirectOptions = $derived([
     { value: "inherit", label: `跟随全局（${app.settings.followRedirects ? "开启" : "关闭"}）` },
     { value: "on", label: "开启", hint: "最多 10 次" },
@@ -509,12 +546,140 @@
     formatting = true;
     try {
       if (draft.bodyRawLang === "xml") draft.body = formatXml(draft.body);
-      else draft.body = await api.formatJson(draft.body, 2);
+      else {
+        // 开启「支持带注释的 JSON」时先移除 // 与 /* */ 注释再交给格式化器
+        const src = app.settings.jsonComments ? stripJsonComments(draft.body) : draft.body;
+        draft.body = await api.formatJson(src, 2);
+      }
     } catch (e) {
       formatError = errorText(e).replace(/^JSON 解析失败：/, "解析失败：");
     } finally {
       formatting = false;
     }
+  }
+
+  function portal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return () => node.remove();
+  }
+
+  function openDynMenu(e: MouseEvent) {
+    e.stopPropagation();
+    autoGenMenuOpen = false;
+    if (dynMenuOpen) {
+      dynMenuOpen = false;
+      return;
+    }
+    const btn = e.currentTarget as HTMLElement;
+    const r = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(404, vw - 16);
+    const height = Math.min(470, Math.max(220, vh - 24));
+    const left = Math.max(8, Math.min(r.left, vw - width - 8));
+    const below = r.bottom + 6;
+    const top = below + height > vh - 8 && r.top - height - 8 > 0 ? Math.max(8, r.top - height - 6) : below;
+    dynMenuPos = { left, top };
+    dynView = "root";
+    dynMenuOpen = true;
+  }
+
+  function closeDynMenu() {
+    dynMenuOpen = false;
+    dynView = "root";
+  }
+
+  /** 在 Body 光标处插入文本并收起动态值面板。 */
+  function insertDynamicToken(token: string) {
+    rawEditor?.insertAtCursor(token);
+    closeDynMenu();
+  }
+
+  /** 固定值：原样插入用户输入的文本。 */
+  function insertFixedValue() {
+    if (!dynFixedText) return;
+    insertDynamicToken(dynFixedText);
+    dynFixedText = "";
+  }
+
+  /** 自定义表达式：插入含 {{变量}} / {{$动态值}} 的模板，发送时由后端解析。 */
+  function insertCustomExpr() {
+    if (!dynExprText.trim()) return;
+    insertDynamicToken(dynExprText);
+    dynExprText = "";
+  }
+
+  /** 取当前接口的字段结构：优先「设计」里维护的 bodySchema，否则从运行 Body 的 JSON 示例反推。 */
+  function resolveAutoGenSchema(): string {
+    const designed = (draft.designParams?.bodySchema ?? "").trim();
+    if (designed) return designed;
+    if (draft.body.trim()) {
+      // 开启注释兼容时也要能从带 // 或 /* */ 的 JSON 示例反推字段结构
+      const inferred = schemaFromSampleJson(stripJsonComments(draft.body));
+      if (!inferred.error && inferred.schema) return inferred.schema;
+    }
+    return "";
+  }
+
+  /** 统一以 raw/json 写入运行 Body 并提示本次使用的策略。 */
+  function fillGeneratedBody(json: string, mode: SchemaGenerateMode) {
+    draft.bodyType = "raw";
+    draft.bodyRawLang = "json";
+    draft.body = json;
+    app.toast(`已按「${schemaGenModeDef(mode).short}」自动生成并填入 Body`, "ok");
+  }
+
+  /** 点击「自动生成」主按钮：直接用上次保存的策略生成，无需打开设置弹窗。 */
+  function runAutoGenerate() {
+    autoGenMenuOpen = false;
+    const mode = loadSchemaGenMode();
+    autoGenMode = mode;
+    const schema = resolveAutoGenSchema();
+    if (!schema) {
+      app.toast("当前没有可用的 Body 字段结构：请先到「设计」定义字段，或填入一段示例 JSON", "err");
+      return;
+    }
+    try {
+      fillGeneratedBody(exampleJson(schema, mode), mode);
+    } catch (e) {
+      app.toast("自动生成失败：" + errorText(e), "err");
+    }
+  }
+
+  /** 展开「自动生成」下拉菜单（自动生成设置 + 当前策略）。 */
+  function toggleAutoGenMenu(e: MouseEvent) {
+    e.stopPropagation();
+    if (autoGenMenuOpen) {
+      autoGenMenuOpen = false;
+      return;
+    }
+    dynMenuOpen = false;
+    const btn = e.currentTarget as HTMLElement;
+    const r = btn.getBoundingClientRect();
+    const width = 208;
+    const height = 80;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(8, Math.min(r.left, vw - width - 8));
+    const below = r.bottom + 4;
+    const top = below + height > vh - 8 && r.top - height - 8 > 0 ? Math.max(8, r.top - height - 4) : below;
+    autoGenMode = loadSchemaGenMode();
+    autoGenMenuPos = { left, top };
+    autoGenMenuOpen = true;
+  }
+
+  /** 打开自动生成设置弹窗（策略选择 + 实时预览）。 */
+  function openAutoGenSettings(e: MouseEvent) {
+    e.stopPropagation();
+    autoGenMenuOpen = false;
+    autoGenSchema = resolveAutoGenSchema();
+    autoGenModalOpen = true;
+  }
+
+  function applyAutoGenerated(json: string, mode: SchemaGenerateMode) {
+    autoGenModalOpen = false;
+    autoGenMode = mode;
+    fillGeneratedBody(json, mode);
   }
 </script>
 
@@ -523,7 +688,11 @@
     presetOpen = false;
   }}
   onkeydown={(e) => {
-    if (e.key === "Escape") presetOpen = false;
+    if (e.key === "Escape") {
+      presetOpen = false;
+      autoGenMenuOpen = false;
+      if (dynMenuOpen) closeDynMenu();
+    }
   }}
 />
 
@@ -716,7 +885,7 @@
       {:else if tab === "settings"}本接口独立于全局的超时 / 重定向 / 证书校验
       {:else if tab === "casePost"}用例专属断言与变量提取，点「运行断言」执行后端完整校验
       {:else if tab === "caseVar"}多组命名参数覆盖，批量运行时逐组展开执行
-      {:else if tab === "scripts"}前置 / 后置脚本（Node.js 沙箱，超时 8 秒）
+      {:else if tab === "scripts"}前置 / 后置脚本（内置 JS 引擎，超时 8 秒）
       {:else}{"支持 {{变量}} 替换"}{/if}
     </span>
     <div class="tab-tools">
@@ -806,7 +975,11 @@
             onchange={(v) => (draft.auth.kind = v)}
           />
         </div>
-        {#if draft.auth.kind === "bearer"}
+        {#if draft.auth.kind === "inherit"}
+          <p class="hint">
+            继承目录级认证：发送时沿当前接口所在目录向上查找最近一套「目录鉴权与脚本」配置并自动注入；找不到时等同无认证。可在左侧目录右键「目录鉴权与脚本…」中设置。
+          </p>
+        {:else if draft.auth.kind === "bearer"}
           <div class="auth-row">
             <label for="auth-token">Token</label>
             <input
@@ -943,6 +1116,56 @@
           <p class="hint">
             获取到的 access token 以 <code>Authorization: Bearer &lt;token&gt;</code> 注入；「回写环境变量」需要先在顶栏选中环境，回写后可在其他接口中用 <code>{"{{变量名}}"}</code> 引用。
           </p>
+        {:else if draft.auth.kind === "jwt"}
+          <div class="auth-row">
+            <label for="auth-jwt-alg">签名算法</label>
+            <Select
+              id="auth-jwt-alg"
+              value={draft.auth.jwtAlgorithm || "HS256"}
+              options={JWT_ALG_OPTIONS}
+              width="100%"
+              searchable={false}
+              ariaLabel="JWT 签名算法"
+              onchange={(v) => (draft.auth.jwtAlgorithm = v)}
+            />
+          </div>
+          <div class="auth-row">
+            <label for="auth-jwt-secret">签名密钥</label>
+            <input
+              id="auth-jwt-secret"
+              class="input mono"
+              type="password"
+              bind:value={draft.auth.jwtSecret}
+              placeholder={"支持变量，例如 {{jwtSecret}}"}
+              spellcheck="false"
+            />
+          </div>
+          <div class="auth-row">
+            <label for="auth-jwt-exp">有效期（秒）</label>
+            <input
+              id="auth-jwt-exp"
+              class="input mono"
+              type="number"
+              min="0"
+              bind:value={draft.auth.jwtExpSeconds}
+              placeholder="3600（<=0 不写入 exp）"
+              spellcheck="false"
+            />
+          </div>
+          <div class="auth-row">
+            <label for="auth-jwt-claims">自定义声明</label>
+            <textarea
+              id="auth-jwt-claims"
+              class="input mono auth-area"
+              rows="3"
+              bind:value={draft.auth.jwtClaims}
+              placeholder={'{"sub":"user-1","role":"admin"}（JSON 对象；可含 {{变量}}）'}
+              spellcheck="false"
+            ></textarea>
+          </div>
+          <p class="hint">
+            每次发送自动签发 JWT：自动写入 <code>iat</code> 与 <code>exp</code>，按所选 HMAC 算法使用密钥签名，并以 <code>Authorization: Bearer &lt;token&gt;</code> 注入（Headers 中手动设置 Authorization 时优先）。
+          </p>
         {:else if draft.auth.kind === "hmac"}
           <div class="auth-row">
             <label for="auth-hmac-alg">算法</label>
@@ -1005,7 +1228,7 @@
             请求头值模板可用 <code>{"{signature}"}</code>（签名）、<code>{"{timestamp}"}</code>（unix 秒）、<code>{"{algorithm}"}</code>（如 HMAC-SHA256）；若 Headers 中已手动设置同名头则以手动为准。
           </p>
         {:else}
-          <p class="hint">当前不启用认证。选择 Bearer、Basic、API Key、Digest、OAuth 2.0 或 HMAC 后会在发送时自动注入凭证。</p>
+          <p class="hint">当前不启用认证。选择继承目录认证、Bearer、Basic、API Key、Digest、OAuth 2.0、JWT 或 HMAC 后会在发送时自动注入凭证。</p>
         {/if}
       </div>
     {:else if tab === "body"}
@@ -1026,12 +1249,47 @@
               ariaLabel="raw 子格式"
               onchange={onRawLangChange}
             />
+            {#if draft.bodyRawLang === "json"}
+              <div class="autogen-split" role="group" aria-label="自动生成">
+                <button
+                  type="button"
+                  class="btn btn-ghost fmt autogen-main"
+                  onclick={runAutoGenerate}
+                  title={`按当前策略「${autoGenModeInfo.short}」根据 Body 字段结构自动生成并填入运行 Body`}
+                  data-testid="auto-gen-btn"
+                >
+                  <Icon name="sparkles" size={13} /> 自动生成
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost fmt autogen-caret"
+                  onclick={toggleAutoGenMenu}
+                  title="自动生成设置"
+                  aria-label="自动生成设置"
+                  aria-haspopup="menu"
+                  aria-expanded={autoGenMenuOpen}
+                  data-testid="auto-gen-menu-btn"
+                >
+                  <Icon name="chevronDown" size={12} />
+                </button>
+              </div>
+            {/if}
+            <button
+              class="btn btn-ghost fmt"
+              onclick={openDynMenu}
+              title="插入动态值：读取环境 / 全局变量、数据生成器、固定值或自定义表达式"
+              aria-haspopup="dialog"
+              aria-expanded={dynMenuOpen}
+              data-testid="insert-dynamic-btn"
+            >
+              <Icon name="bolt" size={13} /> 动态值
+            </button>
             {#if draft.bodyRawLang === "json" || draft.bodyRawLang === "xml"}
               <button
                 class="btn btn-ghost fmt"
                 onclick={formatBody}
                 disabled={formatting || !draft.body.trim()}
-                title={draft.bodyRawLang === "xml" ? "格式化 XML" : "在 Rust 侧用 SIMD 解析并格式化 JSON"}
+                title={draft.bodyRawLang === "xml" ? "格式化 XML" : app.settings.jsonComments ? "格式化 JSON（已开启兼容带注释的 JSON：格式化时自动移除注释）" : "在 Rust 侧用 SIMD 解析并格式化 JSON"}
               >
                 <Icon name="wand" size={13} /> {formatting ? "格式化中…" : "格式化"}
               </button>
@@ -1048,6 +1306,7 @@
           <div class="no-body">该请求不携带请求体，选择上方类型以编辑内容。</div>
         {:else if draft.bodyType === "raw"}
           <CodeEditor
+            bind:this={rawEditor}
             value={draft.body}
             lang={draft.bodyRawLang === "json" || draft.bodyRawLang === "xml" || draft.bodyRawLang === "javascript" ? draft.bodyRawLang : "text"}
             placeholder={rawPlaceholder}
@@ -1193,6 +1452,201 @@
   />
 {/if}
 
+{#if autoGenMenuOpen}
+  <!-- 透明遮罩：点击面板外部关闭菜单（避免依赖冒泡判断，防止切换子视图时误关） -->
+  <button
+    {@attach portal}
+    type="button"
+    class="menu-backdrop"
+    tabindex="-1"
+    aria-label="关闭自动生成菜单"
+    data-testid="auto-gen-backdrop"
+    onclick={() => (autoGenMenuOpen = false)}
+  ></button>
+  <div
+    {@attach portal}
+    class="autogen-menu"
+    role="menu"
+    tabindex="-1"
+    aria-label="自动生成"
+    data-testid="auto-gen-menu"
+    style="left:{autoGenMenuPos.left}px; top:{autoGenMenuPos.top}px;"
+  >
+    <button
+      type="button"
+      class="autogen-menu-item"
+      role="menuitem"
+      onclick={openAutoGenSettings}
+      data-testid="auto-gen-settings-btn"
+    >
+      <Icon name="sliders" size={13} />
+      <span>自动生成设置</span>
+    </button>
+    <div class="autogen-menu-cur" data-testid="auto-gen-current-mode">当前：{autoGenModeInfo.short}</div>
+  </div>
+{/if}
+
+{#if dynMenuOpen}
+  <button
+    {@attach portal}
+    type="button"
+    class="menu-backdrop"
+    tabindex="-1"
+    aria-label="关闭动态值面板"
+    data-testid="dyn-backdrop"
+    onclick={closeDynMenu}
+  ></button>
+  <div
+    {@attach portal}
+    class="dyn-menu"
+    role="dialog"
+    tabindex="-1"
+    aria-label="插入动态值"
+    data-testid="insert-dynamic-menu"
+    style="left:{dynMenuPos.left}px; top:{dynMenuPos.top}px;"
+  >
+    <div class="dyn-head">
+      {#if dynView === "root"}
+        <span class="dyn-title">插入动态值</span>
+      {:else}
+        <button type="button" class="dyn-back" onclick={() => (dynView = "root")} title="返回" aria-label="返回上一级">
+          <Icon name="chevronLeft" size={14} />
+        </button>
+        <span class="dyn-title">{dynViewTitle}</span>
+      {/if}
+      <button type="button" class="dyn-close" onclick={closeDynMenu} title="关闭" aria-label="关闭插入动态值面板">
+        <Icon name="close" size={12} />
+      </button>
+    </div>
+
+    {#if dynView === "root"}
+      <div class="dyn-cats">
+        <button type="button" class="dyn-cat" onclick={() => (dynView = "vars")} data-testid="dyn-cat-vars">
+          <span class="dyn-cat-ico ic-var"><Icon name="key" size={15} /></span>
+          <span class="dyn-cat-txt">
+            <span class="dyn-cat-title">读取变量</span>
+            <span class="dyn-cat-sub">读取环境变量 / 全局变量 / 测试数据</span>
+          </span>
+          <span class="dyn-cat-arrow"><Icon name="chevronRight" size={14} /></span>
+        </button>
+        <button type="button" class="dyn-cat" onclick={() => (dynView = "mock")} data-testid="dyn-cat-mock">
+          <span class="dyn-cat-ico ic-mock"><Icon name="sparkles" size={15} /></span>
+          <span class="dyn-cat-txt">
+            <span class="dyn-cat-title">数据生成器</span>
+            <span class="dyn-cat-sub">生成特定规则 / 随机数据（Mock）</span>
+          </span>
+          <span class="dyn-cat-arrow"><Icon name="chevronRight" size={14} /></span>
+        </button>
+        <button type="button" class="dyn-cat" onclick={() => (dynView = "fixed")} data-testid="dyn-cat-fixed">
+          <span class="dyn-cat-ico ic-fixed"><Icon name="hash" size={15} /></span>
+          <span class="dyn-cat-txt">
+            <span class="dyn-cat-title">固定值</span>
+            <span class="dyn-cat-sub">写死固定值，可进一步数据处理，如加密</span>
+          </span>
+          <span class="dyn-cat-arrow"><Icon name="chevronRight" size={14} /></span>
+        </button>
+        <button type="button" class="dyn-cat" onclick={() => (dynView = "expr")} data-testid="dyn-cat-expr">
+          <span class="dyn-cat-ico ic-expr"><Icon name="code" size={15} /></span>
+          <span class="dyn-cat-txt">
+            <span class="dyn-cat-title">自定义表达式</span>
+            <span class="dyn-cat-sub">满足特定复杂的业务场景需求</span>
+          </span>
+          <span class="dyn-cat-arrow"><Icon name="chevronRight" size={14} /></span>
+        </button>
+      </div>
+    {:else if dynView === "vars"}
+      <div class="dyn-scroll" data-testid="dyn-panel-vars">
+        {#if scopedVars.length === 0}
+          <div class="dyn-empty">当前环境 / 全局变量为空；可在「环境」模块添加变量后插入。</div>
+        {:else}
+          {#each scopedVars.slice(0, 120) as v, i (i)}
+            <button
+              type="button"
+              class="dyn-var"
+              onclick={() => insertDynamicToken(`{{${v.key}}}`)}
+              title={`${v.key} = ${v.value || "（空）"}`}
+            >
+              <span class="dyn-var-key mono">{v.key}</span>
+              <span class="dyn-var-val">{v.value || "（空）"}</span>
+            </button>
+          {/each}
+        {/if}
+      </div>
+      <div class="dyn-foot">点击变量插入 <code>{"{{变量名}}"}</code>，发送时替换为当前环境 / 全局 / 临时变量的值。</div>
+    {:else if dynView === "mock"}
+      <div class="dyn-scroll" data-testid="dyn-panel-mock">
+        {#each MOCK_GROUPS as g (g.label)}
+          <div class="dyn-group-title">{g.label}</div>
+          {#each g.items as it (it.key)}
+            <button
+              type="button"
+              class="dyn-item"
+              onclick={() => insertDynamicToken(it.token)}
+              title={`${it.hint}，插入 ${it.token}`}
+            >
+              <span class="dyn-item-label">{it.label}</span>
+              <span class="dyn-item-token mono">{it.token}</span>
+            </button>
+          {/each}
+        {/each}
+      </div>
+      <div class="dyn-foot">点击生成器插入动态值；发送 JSON 时由后端实时生成新的随机值。</div>
+    {:else if dynView === "fixed"}
+      <div class="dyn-form" data-testid="dyn-panel-fixed">
+        <label class="dyn-field-label" for="dyn-fixed-input">固定值内容</label>
+        <textarea
+          id="dyn-fixed-input"
+          class="dyn-input mono"
+          rows="4"
+          placeholder="输入要写死在 Body 中的文本"
+          spellcheck="false"
+          bind:value={dynFixedText}
+          onkeydown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              insertFixedValue();
+            }
+          }}
+        ></textarea>
+        <div class="dyn-form-actions">
+          <span class="dyn-form-hint">原样插入到 Body 光标处</span>
+          <button type="button" class="btn btn-primary btn-sm" onclick={insertFixedValue} disabled={!dynFixedText} data-testid="dyn-fixed-insert">
+            插入
+          </button>
+        </div>
+      </div>
+    {:else if dynView === "expr"}
+      <div class="dyn-form" data-testid="dyn-panel-expr">
+        <label class="dyn-field-label" for="dyn-expr-input">自定义表达式 / 模板</label>
+        <textarea
+          id="dyn-expr-input"
+          class="dyn-input mono"
+          rows="4"
+          placeholder={"例如：{{$randomString}}-{{$timestamp}} 或 {{baseUrl}}/api/{{$uuid}}"}
+          spellcheck="false"
+          bind:value={dynExprText}
+          onkeydown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              insertCustomExpr();
+            }
+          }}
+        ></textarea>
+        <div class="dyn-form-actions">
+          <span class="dyn-form-hint">支持 {"{{变量}}"} 与 {"{{$uuid}}"} 等动态值，发送时由后端解析</span>
+          <button type="button" class="btn btn-primary btn-sm" onclick={insertCustomExpr} disabled={!dynExprText.trim()} data-testid="dyn-expr-insert">
+            插入
+          </button>
+        </div>
+      </div>
+    {/if}
+  </div>
+{/if}
+
+{#if autoGenModalOpen}
+  <SchemaAutoGenModal schemaText={autoGenSchema} onClose={() => (autoGenModalOpen = false)} onApply={applyAutoGenerated} />
+{/if}
+
 <style>
   .req {
     position: relative;
@@ -1307,7 +1761,7 @@
   }
   .url-clear:hover {
     background: rgba(251, 113, 133, 0.2);
-    color: #fecdd3;
+    color: var(--danger);
   }
   .url-suggest {
     position: absolute;
@@ -1511,8 +1965,8 @@
     width: 5px;
     height: 5px;
     border-radius: 50%;
-    background: #22d3ee;
-    box-shadow: 0 0 6px #22d3ee;
+    background: var(--accent-2);
+    box-shadow: 0 0 6px var(--accent-2);
   }
   .tab-hint {
     margin-left: auto;
@@ -1545,6 +1999,9 @@
     display: inline-flex;
     color: #a855f7;
     flex-shrink: 0;
+  }
+  :global([data-theme="light"]) .flask-ico {
+    color: #7e22ce;
   }
   .ct-label {
     font-size: var(--text-md);
@@ -1794,6 +2251,90 @@
     height: 26px;
     padding: 0 8px;
     font-size: calc(12px * var(--font-scale));
+  }
+  .autogen-split {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    height: 26px;
+    border-radius: var(--r-md);
+    transition: background var(--dur-1) var(--ease);
+  }
+  .autogen-split:hover,
+  .autogen-split:focus-within {
+    background: var(--hover);
+  }
+  .autogen-split .fmt {
+    padding: 0;
+    background: transparent;
+    border-color: transparent;
+  }
+  .autogen-split .autogen-main {
+    padding: 0 4px 0 8px;
+    gap: 4px;
+  }
+  .autogen-split .autogen-caret {
+    padding: 0 6px 0 3px;
+    color: var(--text-faint);
+  }
+  .autogen-split:hover .fmt,
+  .autogen-split .fmt:hover {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text);
+  }
+  .autogen-split:hover .autogen-caret {
+    color: var(--text-dim);
+  }
+  .menu-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: default;
+  }
+  .autogen-menu {
+    position: fixed;
+    z-index: 97;
+    width: 208px;
+    padding: 4px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--popover-solid);
+    color: var(--text);
+    box-shadow: var(--shadow-pop);
+    font-size: var(--text-xs);
+  }
+  .autogen-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 32px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-strong);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    text-align: left;
+    cursor: pointer;
+  }
+  .autogen-menu-item:hover {
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+  }
+  .autogen-menu-cur {
+    padding: 3px 8px 5px 29px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--text-faint);
   }
   .body-meta {
     margin-left: auto;
@@ -2250,6 +2791,15 @@
     background: rgba(244, 63, 94, 0.16);
     color: #e11d48;
   }
+  :global([data-theme="light"]) .scope-tag.env.t-sit {
+    color: #1d4ed8;
+  }
+  :global([data-theme="light"]) .scope-tag.env.t-uat {
+    color: #b45309;
+  }
+  :global([data-theme="light"]) .scope-tag.env.t-prod {
+    color: #be123c;
+  }
   .scope-tag.env.t-other {
     background: var(--surface-2);
     color: var(--text-dim);
@@ -2356,5 +2906,287 @@
   .url-prefix + .url-wrap .url-input {
     border-top-left-radius: 0;
     border-bottom-left-radius: 0;
+  }
+  .dyn-menu {
+    position: fixed;
+    z-index: 96;
+    width: min(404px, calc(100vw - 16px));
+    max-height: min(470px, calc(100vh - 24px));
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-lg);
+    background: var(--popover-solid);
+    color: var(--text);
+    box-shadow: var(--shadow-pop);
+    font-size: var(--text-xs);
+  }
+  .dyn-head {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 42px;
+    padding: 0 10px 0 14px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .dyn-title {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    color: var(--text-strong);
+  }
+  .dyn-back,
+  .dyn-close {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+  }
+  .dyn-back {
+    margin-left: -6px;
+  }
+  .dyn-back:hover,
+  .dyn-close:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .dyn-close {
+    margin-right: -2px;
+  }
+  .dyn-cats {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px;
+  }
+  .dyn-cat {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    padding: 10px;
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--dur-1) var(--ease);
+  }
+  .dyn-cat:hover {
+    background: var(--hover);
+  }
+  .dyn-cat-ico {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+  }
+  .dyn-cat-ico.ic-var {
+    background: rgba(99, 132, 255, 0.16);
+    color: #8ea6ff;
+  }
+  .dyn-cat-ico.ic-mock {
+    background: rgba(236, 72, 153, 0.16);
+    color: #f472b6;
+  }
+  .dyn-cat-ico.ic-fixed,
+  .dyn-cat-ico.ic-expr {
+    background: var(--surface-2);
+    color: var(--text-dim);
+  }
+  :global([data-theme="light"]) .dyn-cat-ico.ic-var {
+    background: rgba(79, 70, 229, 0.12);
+    color: #4f46e5;
+  }
+  :global([data-theme="light"]) .dyn-cat-ico.ic-mock {
+    background: rgba(219, 39, 119, 0.12);
+    color: #be185d;
+  }
+  .dyn-cat-txt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .dyn-cat-title {
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    color: var(--text-strong);
+    line-height: 1.3;
+  }
+  .dyn-cat-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    color: var(--text-dim);
+    line-height: 1.4;
+  }
+  .dyn-cat-arrow {
+    flex-shrink: 0;
+    display: inline-flex;
+    color: var(--text-faint);
+    transition: color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+  }
+  .dyn-cat:hover .dyn-cat-arrow {
+    color: var(--text);
+    transform: translateX(1px);
+  }
+  .dyn-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 6px 8px;
+  }
+  .dyn-group-title {
+    padding: 7px 6px 4px;
+    font-size: 10.5px;
+    font-weight: var(--weight-semibold);
+    color: var(--text-faint);
+    letter-spacing: 0.02em;
+  }
+  .dyn-empty {
+    padding: 10px 8px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+    line-height: 1.55;
+  }
+  .dyn-var {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+  }
+  .dyn-var:hover {
+    background: var(--accent-soft);
+  }
+  .dyn-var-key {
+    flex-shrink: 0;
+    font-size: 11.5px;
+    color: var(--accent-ink);
+  }
+  .dyn-var-val {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+  .dyn-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+  }
+  .dyn-item:hover {
+    background: var(--accent-soft);
+  }
+  .dyn-item-label {
+    flex-shrink: 0;
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    color: var(--text-strong);
+  }
+  .dyn-item-token {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+    font-size: 11px;
+    color: var(--accent-ink);
+  }
+  .dyn-foot {
+    flex-shrink: 0;
+    padding: 7px 12px;
+    border-top: 1px solid var(--divider);
+    background: var(--panel-inset);
+    font-size: 10.5px;
+    color: var(--text-faint);
+    line-height: 1.5;
+  }
+  .dyn-foot code {
+    font-family: var(--mono);
+    color: var(--accent-ink);
+  }
+  .dyn-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px 14px;
+  }
+  .dyn-field-label {
+    font-size: 11px;
+    font-weight: var(--weight-semibold);
+    color: var(--text-dim);
+  }
+  .dyn-input {
+    width: 100%;
+    min-height: 92px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--panel-inset);
+    color: var(--text-code);
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    resize: vertical;
+    outline: none;
+    box-sizing: border-box;
+  }
+  .dyn-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.16);
+  }
+  .dyn-input::placeholder {
+    color: var(--text-faint);
+  }
+  .dyn-form-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .dyn-form-hint {
+    font-size: 11px;
+    color: var(--text-faint);
+    line-height: 1.45;
   }
 </style>

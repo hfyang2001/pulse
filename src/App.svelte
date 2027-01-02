@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
-  let appVersion = $state("0.1.1");
+  let appVersion = $state("0.1.2");
   import { fade, fly } from "svelte/transition";
   import { app } from "./lib/store.svelte";
   import TopBar from "./lib/components/TopBar.svelte";
@@ -12,6 +12,7 @@
   import RightPanel from "./lib/components/RightPanel.svelte";
   import InterfaceDoc from "./lib/components/InterfaceDoc.svelte";
   import InterfaceDesign from "./lib/components/InterfaceDesign.svelte";
+  import InterfaceChanges from "./lib/components/InterfaceChanges.svelte";
   import CookiesModal from "./lib/components/CookiesModal.svelte";
   import RunModal from "./lib/components/RunModal.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
@@ -39,6 +40,9 @@
   import EnvStackModal from "./lib/components/EnvStackModal.svelte";
   import SelfTestPage from "./lib/components/SelfTestPage.svelte";
   import ToolsPage from "./lib/components/ToolsPage.svelte";
+  import FolderConfigModal from "./lib/components/FolderConfigModal.svelte";
+  import RealtimePage from "./lib/components/RealtimePage.svelte";
+  import { comboFromEvent } from "./lib/shortcuts";
 
   let dragKind = $state<"rows" | "cols" | "right" | null>(null);
 
@@ -66,28 +70,56 @@
   });
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.ctrlKey || e.metaKey) {
-      const key = e.key.toLowerCase();
-      if (key === "k") {
-        e.preventDefault();
-        if (app.paletteOpen) app.closePalette();
-        else app.openPalette();
-        return;
-      }
-      if (app.paletteOpen) return;
-      if (e.key === "Tab") {
-        e.preventDefault();
-        app.cycleTab(e.shiftKey ? -1 : 1);
-        return;
-      }
-      if (e.key === "Enter") {
-        e.preventDefault();
-        app.send();
-      } else if (key === "s") {
-        e.preventDefault();
-        if (app.activeTab?.kind === "case") void app.saveCaseTabDirect(app.activeTab.key);
-        else app.saveDraft(true);
-      }
+    const combo = comboFromEvent(e);
+    if (!combo) return;
+    const s = app.shortcuts;
+    // 命令面板打开时只响应「打开/关闭命令面板」这一项，其余按键交给面板搜索框
+    if (s.palette && combo === s.palette) {
+      e.preventDefault();
+      if (app.paletteOpen) app.closePalette();
+      else app.openPalette();
+      return;
+    }
+    if (app.paletteOpen) return;
+    if (s.send && combo === s.send) {
+      e.preventDefault();
+      app.send();
+      return;
+    }
+    if (s.save && combo === s.save) {
+      e.preventDefault();
+      if (app.activeTab?.kind === "case") void app.saveCaseTabDirect(app.activeTab.key);
+      else void app.saveDraft(true);
+      return;
+    }
+    if (s.cycleTabPrev && combo === s.cycleTabPrev) {
+      e.preventDefault();
+      app.cycleTab(-1);
+      return;
+    }
+    if (s.cycleTab && combo === s.cycleTab) {
+      e.preventDefault();
+      app.cycleTab(e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (s.newQuick && combo === s.newQuick) {
+      e.preventDefault();
+      void app.newQuickRequest();
+      return;
+    }
+    if (s.closeTab && combo === s.closeTab) {
+      e.preventDefault();
+      if (app.activeTabKey) void app.requestCloseTab(app.activeTabKey);
+      return;
+    }
+    if (s.openSettings && combo === s.openSettings) {
+      e.preventDefault();
+      app.setModule("settings");
+      return;
+    }
+    if (s.openRealtime && combo === s.openRealtime) {
+      e.preventDefault();
+      app.setModule("realtime");
     }
   }
 
@@ -173,6 +205,8 @@
             <InterfaceDoc />
           {:else if app.activeTab.kind === "interface" && app.activeView === "design"}
             <InterfaceDesign />
+          {:else if app.activeTab.kind === "interface" && app.activeView === "changes"}
+            <InterfaceChanges />
           {:else if app.splitMode === "none"}
             <div class="single-pane">
               <div class="pane-switch segmented" role="tablist" aria-label="单面板切换">
@@ -254,6 +288,8 @@
       {/if}
       {:else if app.module === "overview"}
         <OverviewPage />
+      {:else if app.module === "realtime"}
+        <div class="module-page"><RealtimePage /></div>
       {:else if app.module === "test"}
         <div class="module-page"><TestCenterModal inline onclose={() => app.setModule("api")} /></div>
       {:else if app.module === "mock"}
@@ -270,14 +306,15 @@
     </div>
     <footer class="statusbar">
       <span class="sb-item"><i class="led"></i> 本地模式 · 数据仅存于本机</span>
+      {#if app.popoutKey}<span class="sb-item">独立窗口</span>{/if}
       <span class="sb-item">SQLite · WAL</span>
       <span class="sb-item">{app.interfaces.length} 个接口</span>
       <span class="sb-item">{app.environments.length} 个环境</span>
       <span class="sb-item">{app.cookies.length} 条 Cookie</span>
       <span class="sb-grow"></span>
-      <span class="sb-item mono-hint">Ctrl+Enter 发送</span>
-      <span class="sb-item mono-hint">Ctrl+K 搜索</span>
-      <span class="sb-item mono-hint">Ctrl+Tab 切换标签</span>
+      <span class="sb-item mono-hint">{app.shortcutFor("send") || "—"} 发送</span>
+      <span class="sb-item mono-hint">{app.shortcutFor("palette") || "—"} 搜索</span>
+      <span class="sb-item mono-hint">{app.shortcutFor("cycleTab") || "—"} 切换标签</span>
       <span class="sb-item brand-foot">Pulse v{appVersion}</span>
     </footer>
   {/if}
@@ -292,6 +329,7 @@
   {#if app.modal === "projectSettings"}<ProjectSettingsModal />{/if}
   {#if app.modal === "settings"}<SettingsModal />{/if}
   {#if app.modal === "variables"}<VariablesModal />{/if}
+  {#if app.modal === "folderConfig"}<FolderConfigModal />{/if}
   {#if app.modal === "importExport"}<ImportExportModal />{/if}
   {#if app.modal === "testCenter"}<TestCenterModal onclose={() => (app.modal = null)} />{/if}
   {#if app.modal === "mock"}<MockModal onclose={() => (app.modal = null)} />{/if}

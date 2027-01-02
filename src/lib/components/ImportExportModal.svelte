@@ -51,7 +51,8 @@
   ];
 
   const EXPORT_FORMATS: ExportFormat[] = [
-    { value: "openapi", label: "OpenAPI 3（JSON）", icon: "braces", ext: "json", filter: "OpenAPI JSON" },
+    { value: "openapi", label: "OpenAPI 3.0（JSON）", icon: "braces", ext: "json", filter: "OpenAPI JSON" },
+    { value: "openapi-yaml", label: "OpenAPI 3.1（YAML）", icon: "doc", ext: "yaml", filter: "OpenAPI YAML" },
     { value: "postman", label: "Postman Collection v2.1", icon: "box", ext: "json", filter: "Postman Collection" },
     { value: "markdown", label: "Markdown 文档", icon: "doc", ext: "md", filter: "Markdown" },
     { value: "html", label: "HTML 静态单文件", icon: "code", ext: "html", filter: "HTML" },
@@ -72,6 +73,30 @@
   let exportFormat = $state("openapi");
   let exporting = $state(false);
   let exportError = $state<string | null>(null);
+  // .pulse 项目包安全选项（P0-4）
+  let pulseIncludeSecrets = $state(false);
+  let pulsePassword = $state("");
+  // 导出范围（P1-1 选择性导出）："" 表示全部接口；否则为目录 ID（含子目录）
+  let exportFolderId = $state("");
+
+  const folderPathOf = (f: (typeof app.folders)[number]): string => {
+    const byId = new Map(app.folders.map((x) => [x.id, x]));
+    const names = [f.name || "未命名目录"];
+    let cur: (typeof app.folders)[number] | undefined = f;
+    let guard = 0;
+    while (cur?.parentId && guard++ < 100) {
+      const p = byId.get(cur.parentId);
+      if (!p) break;
+      names.unshift(p.name || "未命名目录");
+      cur = p;
+    }
+    return names.join(" / ");
+  };
+
+  const exportScopeOptions = $derived<SelectOption[]>([
+    { value: "", label: "全部接口与目录", icon: "list" },
+    ...app.folders.map((f) => ({ value: f.id, label: `仅目录：${folderPathOf(f)}`, icon: "folder" })),
+  ]);
 
   const currentImport = $derived(IMPORT_FORMATS.find((f) => f.value === importFormat) ?? IMPORT_FORMATS[0]);
   const currentExport = $derived(EXPORT_FORMATS.find((f) => f.value === exportFormat) ?? EXPORT_FORMATS[0]);
@@ -142,7 +167,7 @@
       });
       if (!picked) return;
       exporting = true;
-      await app.saveExport(fmt.value, picked);
+      await app.saveExport(fmt.value, picked, { folderId: exportFolderId || null });
     } catch (e) {
       exportError = errorText(e);
     } finally {
@@ -264,10 +289,23 @@
         </div>
       </div>
 
+      <div class="field">
+        <label class="lbl" for="ie-export-scope">导出范围</label>
+        <Select
+          value={exportFolderId}
+          options={exportScopeOptions}
+          onchange={(v) => (exportFolderId = v)}
+          width="100%"
+          ariaLabel="导出范围"
+          id="ie-export-scope"
+        />
+        <p class="hint">导出 OpenAPI 时会带上请求头参数、全部参考响应与响应 Schema，并把数据模型引用转换为 components.schemas $ref。</p>
+      </div>
+
       <div class="note-card">
         <Icon name="info" size={14} />
         <span>
-          将当前项目（<b>{app.activeProject?.name ?? "未选择"}</b>）的全部接口与目录导出为 <b>{currentExport.label}</b>，保存扩展名为 .{currentExport.ext}。
+          将当前项目（<b>{app.activeProject?.name ?? "未选择"}</b>）{exportFolderId ? "所选目录（含子目录）" : "的全部接口与目录"}导出为 <b>{currentExport.label}</b>，保存扩展名为 .{currentExport.ext}。
         </span>
       </div>
 
@@ -287,14 +325,33 @@
       <div class="note-card pulse-card">
         <span class="pulse-ico"><Icon name="bolt" size={16} /></span>
         <span>
-          <b>.pulse 项目包</b> 是 Pulse 的自研打包格式，包含当前项目的接口、目录、环境、Cookie、全局 / 目录变量与公共参数；导入后会作为新项目加入项目列表。
+          <b>.pulse 项目包</b> 是 Pulse 的自研打包格式（v3），包含当前项目的接口、目录、环境、变量与公共参数、数据模型、用例、接口脚本、Mock 规则、测试数据集、场景、定时任务与公共脚本；导入后会作为新项目加入项目列表。
         </span>
       </div>
+      <div class="pulse-options">
+        <label class="pulse-check">
+          <input type="checkbox" bind:checked={pulseIncludeSecrets} />
+          <span><b>包含敏感值</b><em>默认不导出 Token / 密码 / 标记为敏感的变量值；仅在完整迁移时勾选</em></span>
+        </label>
+        <div class="pulse-pass">
+          <label class="lbl" for="pulse-password">加密口令（可选）</label>
+          <input
+            id="pulse-password"
+            class="input"
+            type="password"
+            bind:value={pulsePassword}
+            placeholder="留空则不加密；导入加密包时填写同一口令"
+            autocomplete="new-password"
+            spellcheck="false"
+          />
+          <p class="hint">填写口令后导出的 .pulse 文件使用 AES-256-GCM + Argon2id 加密；导入时输入相同口令即可解密。忘记口令无法恢复。</p>
+        </div>
+      </div>
       <div class="pulse-actions">
-        <button class="btn btn-primary" onclick={() => app.exportProject()}>
+        <button class="btn btn-primary" onclick={() => app.exportProject({ includeSecrets: pulseIncludeSecrets, password: pulsePassword })}>
           <Icon name="download" size={13} /> 导出当前项目为 .pulse
         </button>
-        <button class="btn" onclick={() => app.importProject()}>
+        <button class="btn" onclick={() => app.importProject(pulsePassword)}>
           <Icon name="upload" size={13} /> 导入 .pulse 为新项目
         </button>
       </div>
@@ -529,6 +586,45 @@
     flex-shrink: 0;
     margin-top: 2px;
     color: var(--accent-ink);
+  }
+  .pulse-options {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    background: var(--surface-1);
+  }
+  .pulse-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: var(--text-sm);
+    color: var(--text);
+  }
+  .pulse-check input {
+    margin-top: 2px;
+  }
+  .pulse-check span {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .pulse-check em {
+    font-style: normal;
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    line-height: 1.5;
+  }
+  .pulse-pass {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .pulse-pass .lbl {
+    font-size: var(--text-xs);
+    color: var(--text-dim);
   }
   .pulse-card {
     border-color: var(--accent-border);

@@ -17,6 +17,83 @@ const CALLBACK_TIMEOUT_SECS: u64 = 180;
 /// Treat cached tokens as expired slightly before their real expiry to avoid racing the server.
 const REFRESH_MARGIN_MS: i64 = 30_000;
 
+fn jwt_substitute(raw: &str, vars: &HashMap<String, String>, unresolved: &mut Vec<String>) -> String {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").unwrap());
+    RE.replace_all(raw, |caps: &regex::Captures| {
+        let name = caps[1].trim();
+        match vars.get(name) {
+            Some(v) => v.clone(),
+            None => {
+                if !unresolved.iter().any(|u| u == name) {
+                    unresolved.push(name.to_string());
+                }
+                caps[0].to_string()
+            }
+        }
+    })
+    .into_owned()
+}
+
+/// JWT 自动签发（HS256 / HS384 / HS512）：注入 iat / exp 与自定义 JSON 声明，返回紧凑 token。
+pub fn build_jwt(auth: &AuthConfig, vars: &HashMap<String, String>, unresolved: &mut Vec<String>) -> PulseResult<String> {
+    use hmac::{Hmac, Mac};
+    use sha2::{Sha256, Sha384, Sha512};
+
+    let alg = match auth.jwt_algorithm.trim().to_ascii_uppercase().as_str() {
+        "" | "HS256" => "HS256",
+        "HS384" => "HS384",
+        "HS512" => "HS512",
+        other => return Err(PulseError::BadInput(format!("不支持的 JWT 算法：{other}（仅支持 HS256 / HS384 / HS512）"))),
+    };
+    let secret = jwt_substitute(&auth.jwt_secret, vars, unresolved);
+    if secret.trim().is_empty() {
+        return Err(PulseError::BadInput("JWT 签名密钥不能为空".into()));
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut claims: serde_json::Map<String, serde_json::Value> = if auth.jwt_claims.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        let text = jwt_substitute(&auth.jwt_claims, vars, unresolved);
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Object(obj)) => obj,
+            _ => return Err(PulseError::BadInput("JWT 自定义声明必须是 JSON 对象，如 {\"sub\":\"u1\"}".into())),
+        }
+    };
+    claims.entry("iat").or_insert(serde_json::json!(now));
+    if auth.jwt_exp_seconds > 0 {
+        claims.entry("exp").or_insert(serde_json::json!(now + auth.jwt_exp_seconds));
+    }
+    let header = serde_json::json!({"alg": alg, "typ": "JWT"});
+    let enc = |v: &serde_json::Value| -> PulseResult<String> {
+        let text = serde_json::to_string(v).map_err(|e| PulseError::Other(e.to_string()))?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes()))
+    };
+    let signing_input = format!("{}.{}", enc(&header)?, enc(&serde_json::Value::Object(claims))?);
+    let sign = |bytes: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let sig = match alg {
+        "HS256" => {
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+                .map_err(|_| PulseError::BadInput("JWT 签名密钥无效".into()))?;
+            mac.update(signing_input.as_bytes());
+            sign(mac.finalize().into_bytes().to_vec())
+        }
+        "HS384" => {
+            let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(secret.as_bytes())
+                .map_err(|_| PulseError::BadInput("JWT 签名密钥无效".into()))?;
+            mac.update(signing_input.as_bytes());
+            sign(mac.finalize().into_bytes().to_vec())
+        }
+        _ => {
+            let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(secret.as_bytes())
+                .map_err(|_| PulseError::BadInput("JWT 签名密钥无效".into()))?;
+            mac.update(signing_input.as_bytes());
+            sign(mac.finalize().into_bytes().to_vec())
+        }
+    };
+    Ok(format!("{signing_input}.{sig}"))
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedToken {
     pub access_token: String,
@@ -601,6 +678,44 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn jwt_hs256_has_valid_structure_and_signature() {
+        let auth = AuthConfig {
+            kind: "jwt".into(),
+            jwt_algorithm: "HS256".into(),
+            jwt_secret: "my-secret".into(),
+            jwt_claims: r#"{"sub":"u-1","role":"{{role}}"}"#.into(),
+            jwt_exp_seconds: 600,
+            ..Default::default()
+        };
+        let mut vars = HashMap::new();
+        vars.insert("role".to_string(), "admin".to_string());
+        let mut unresolved = Vec::new();
+        let token = build_jwt(&auth, &vars, &mut unresolved).unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let decode = |p: &str| -> serde_json::Value {
+            serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap()
+        };
+        assert_eq!(decode(parts[0])["alg"], "HS256");
+        let payload = decode(parts[1]);
+        assert_eq!(payload["sub"], "u-1");
+        assert_eq!(payload["role"], "admin");
+        assert!(payload["exp"].as_i64().unwrap() > payload["iat"].as_i64().unwrap());
+        use hmac::Mac as _;
+        let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(b"my-secret").unwrap();
+        mac.update(format!("{}.{}", parts[0], parts[1]).as_bytes());
+        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        assert_eq!(parts[2], expected);
+
+        let mut bad = auth.clone();
+        bad.jwt_secret = String::new();
+        assert!(build_jwt(&bad, &vars, &mut unresolved).is_err());
+        let mut bad2 = auth.clone();
+        bad2.jwt_claims = "not json".into();
+        assert!(build_jwt(&bad2, &vars, &mut unresolved).is_err());
+    }
+
     fn pkce_verifier_and_challenge_shape() {
         let verifier = pkce_verifier();
         assert_eq!(verifier.len(), 43);

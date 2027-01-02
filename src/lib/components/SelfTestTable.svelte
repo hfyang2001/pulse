@@ -1145,6 +1145,10 @@
   .pt-p1 { color: #f97316 !important; }
   .pt-p2 { color: #3b82f6 !important; }
   .pt-p3 { color: var(--text-dim) !important; }
+  /* 亮色主题下 P0–P2 使用深色阶，避免浅底上低对比 */
+  :global([data-theme="light"]) .pt-p0 { color: #dc2626 !important; }
+  :global([data-theme="light"]) .pt-p1 { color: #c2410c !important; }
+  :global([data-theme="light"]) .pt-p2 { color: #2563eb !important; }
 
   .autosave-lbl {
     display: inline-flex;
@@ -1596,6 +1600,9 @@
   .evm-interface {
     background: rgba(167, 139, 250, 0.15);
     color: #a78bfa;
+  }
+  :global([data-theme="light"]) .evm-interface {
+    color: #6d28d9;
   }
   .evm-manual {
     background: rgba(229, 174, 56, 0.12);

@@ -9,6 +9,7 @@
   import SelfTestTable from "./SelfTestTable.svelte";
   import SelftestGenerateModal from "./SelftestGenerateModal.svelte";
   import SelftestScopeModal from "./SelftestScopeModal.svelte";
+  import SelftestPlanImportModal from "./SelftestPlanImportModal.svelte";
   import { uid } from "../format";
   import {
     buildPrMarkdown,
@@ -79,7 +80,9 @@
   let exportBusy = $state(false);
   let runningStepId = $state<string | null>(null);
   let genModalOpen = $state(false);
+  let planModalOpen = $state(false);
   let scopeModalOpen = $state(false);
+  let backfillBusy = $state(false);
   let covPanelOpen = $state(false);
   let gitBusy = $state(false);
   let gitDirtyCount = $state<number | null>(null);
@@ -542,6 +545,53 @@
     });
   }
 
+  /** P2-3：截图上传前压缩（最长边 1600px，优先 WebP，失败回落 JPEG），显著减小自测报告 HTML 体积。 */
+  async function compressImageFile(file: File): Promise<{ dataUrl: string; ext: string }> {
+    const rawExt = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
+    const original = await fileToDataUrl(file);
+    // GIF / SVG 保留原样（动图与矢量图不能走 Canvas）；小图不压缩
+    if (file.type === "image/gif" || file.type === "image/svg+xml" || file.size < 80 * 1024) {
+      return { dataUrl: original, ext: rawExt };
+    }
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("图片解码失败"));
+        el.src = original;
+      });
+      const maxSide = 1600;
+      const naturalW = img.naturalWidth || maxSide;
+      const naturalH = img.naturalHeight || 1;
+      const scale = Math.min(1, maxSide / Math.max(naturalW, naturalH));
+      const w = Math.max(1, Math.round(naturalW * scale));
+      const h = Math.max(1, Math.round(naturalH * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return { dataUrl: original, ext: rawExt };
+      ctx.drawImage(img, 0, 0, w, h);
+      let compressed = canvas.toDataURL("image/webp", 0.82);
+      let ext = "webp";
+      if (!compressed.startsWith("data:image/webp")) {
+        // 环境不支持 WebP 编码时回落 JPEG（白底铺底避免透明区域变黑）
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        compressed = canvas.toDataURL("image/jpeg", 0.82);
+        ext = "jpg";
+      }
+      // 只有压缩后确实更小才采用
+      if (!compressed.startsWith("data:image/") || compressed.length >= original.length) {
+        return { dataUrl: original, ext: rawExt };
+      }
+      return { dataUrl: compressed, ext };
+    } catch {
+      return { dataUrl: original, ext: rawExt };
+    }
+  }
+
   async function uploadImageFiles(stepId: string, files: File[]) {
     if (!form) return;
     const step = form.steps.find((s) => s.id === stepId);
@@ -550,8 +600,7 @@
     for (const f of files) {
       if (!f.type.startsWith("image/")) continue;
       try {
-        const dataUrl = await fileToDataUrl(f);
-        const ext = (f.type.split("/")[1] || "png").replace("jpeg", "jpg");
+        const { dataUrl, ext } = await compressImageFile(f);
         const savedName = await api.saveSelftestImage(dataUrl, ext);
         step.images.push(savedName);
         imgUrls = { ...imgUrls, [savedName]: dataUrl };
@@ -899,6 +948,54 @@
     }
   }
 
+  /** 导出 Markdown 文件（含隐藏回填数据与截图文件名，方便再次回填导入）。 */
+  async function exportMarkdownReport() {
+    if (!reportForm || exportBusy) return;
+    exportBusy = true;
+    try {
+      if (!(await flushForReview())) return;
+      const md = buildPrMarkdown(reportForm, items, { ifaceLabelOf, casesById: casesByIdMap, embedBackfill: true });
+      const path = await save({
+        defaultPath: `${fileSafe(reportForm.name)}.md`,
+        filters: [{ name: "Markdown 自测报告", extensions: ["md"] }],
+      });
+      if (!path) return;
+      const out = await api.saveResponseBody({ path, bodyText: md });
+      app.toast("已导出 Markdown 报告（含隐藏回填数据，可再次导入回填）：" + out, "ok");
+    } catch (e) {
+      app.toast("导出 Markdown 报告失败：" + errorText(e), "err");
+    } finally {
+      exportBusy = false;
+    }
+  }
+
+  /** 选择 Pulse 导出的 HTML / Markdown 文件，回填恢复为新的自测报告。 */
+  async function importBackfillReport() {
+    const pid = app.activeProjectId;
+    if (!pid || backfillBusy) return;
+    if (reportForm && !(await flushForReview())) return;
+    try {
+      const picked = await open({
+        multiple: false,
+        title: "选择 Pulse 导出的 HTML / Markdown 自测报告（含隐藏回填数据）",
+        filters: [{ name: "自测报告 HTML / Markdown", extensions: ["html", "htm", "md", "markdown"] }],
+      });
+      if (!picked || typeof picked !== "string") return;
+      backfillBusy = true;
+      const res = await api.importSelftestReport(pid, picked);
+      await loadReports(pid);
+      if (res.report?.id) await selectReport(res.report.id);
+      const extra: string[] = [];
+      if (res.imagesRestored > 0) extra.push(`恢复截图 ${res.imagesRestored} 张`);
+      if (res.missingBindings > 0) extra.push(`清理已失效的接口/用例绑定 ${res.missingBindings} 处`);
+      app.toast(`回填导入完成：${res.items.length} 个场景${extra.length ? "，" + extra.join("，") : ""}`, "ok");
+    } catch (e) {
+      app.toast("回填导入失败：" + errorText(e), "err");
+    } finally {
+      backfillBusy = false;
+    }
+  }
+
   async function copyMarkdownSummary() {
     if (!reportForm) return;
     try {
@@ -942,6 +1039,16 @@
         />
         <button type="button" class="btn btn-primary btn-sm" onclick={createReport} disabled={!app.activeProjectId}>
           <Icon name="plus" size={12} /> 新建报告
+        </button>
+        <button
+          type="button"
+          class="btn btn-subtle btn-sm"
+          data-testid="st-import-backfill-btn"
+          onclick={() => void importBackfillReport()}
+          disabled={!app.activeProjectId || backfillBusy}
+          title="选择 Pulse 导出的 HTML 报告或 Markdown 文件（含隐藏回填数据），还原为可编辑自测报告"
+        >
+          <Icon name="download" size={12} /> {backfillBusy ? "回填中…" : "回填导入"}
         </button>
         {#if reportForm}
           <button type="button" class={["btn btn-sm", { "btn-danger": confirmDelReport, "btn-ghost": !confirmDelReport }]} onclick={removeReport} title="删除当前报告及全部场景">
@@ -993,6 +1100,9 @@
         <button type="button" class="btn btn-primary btn-sm" data-testid="st-export-html-btn" onclick={exportHtmlReport} disabled={exportBusy}>
           <Icon name="download" size={12} /> {exportBusy ? "导出中…" : "导出评审版 HTML"}
         </button>
+        <button type="button" class="btn btn-sm" data-testid="st-export-md-btn" onclick={exportMarkdownReport} disabled={exportBusy} title="导出 Markdown 文件（附隐藏回填数据，可再次导入回填）">
+          <Icon name="doc" size={12} /> 导出 Markdown
+        </button>
       </div>
       <div class="st-ctx-row">
         <span class="ctx-lbl">代码版本</span>
@@ -1010,6 +1120,16 @@
         </button>
         <button type="button" class="btn btn-subtle btn-sm" data-testid="st-open-gen-btn" onclick={async () => { if (await flushForReview()) genModalOpen = true; }} disabled={!reportForm}>
           <Icon name="wand" size={12} /> 从接口/用例生成场景
+        </button>
+        <button
+          type="button"
+          class="btn btn-subtle btn-sm"
+          data-testid="st-import-plan-btn"
+          onclick={async () => { if (await flushForReview()) planModalOpen = true; }}
+          disabled={!reportForm}
+          title="把一次「测试计划」执行报告整套导入为自测场景（按目录分类、自动带入实测结果与断言证据）"
+        >
+          <Icon name="download" size={12} /> 导入测试计划
         </button>
         <button type="button" class="btn btn-primary btn-sm" data-testid="st-run-all-btn" onclick={() => void runBatchAll(false)} disabled={app.selftestRun.running}>
           <Icon name="play" size={12} /> {app.selftestRun.running ? `实测中 ${app.selftestRun.done}/${app.selftestRun.total}` : "一键实测全部"}
@@ -1436,6 +1556,23 @@
   />
 {/if}
 
+{#if planModalOpen && reportForm}
+  <SelftestPlanImportModal
+    reportId={reportForm.id}
+    items={items}
+    onClose={() => (planModalOpen = false)}
+    onDone={(created) => {
+      mergeGeneratedOnly(created);
+      items = [...items];
+      if (reportForm && reportForm.status === "draft" && created.length > 0) {
+        reportForm.status = "active";
+        void saveReportForm(false);
+      }
+      void loadProjectCases(app.activeProjectId);
+    }}
+  />
+{/if}
+
 <style>
   .st-page {
     flex: 1;
@@ -1547,6 +1684,10 @@
   .pri-p1 { color: #f97316 !important; }
   .pri-p2 { color: #3b82f6 !important; }
   .pri-p3 { color: var(--text-dim) !important; }
+  /* 亮色主题下 P0–P2 改用深一档色阶，保证在白底 / 浅灰底上对比度 ≥ 4.5 */
+  :global([data-theme="light"]) .pri-p0 { color: #dc2626 !important; }
+  :global([data-theme="light"]) .pri-p1 { color: #c2410c !important; }
+  :global([data-theme="light"]) .pri-p2 { color: #2563eb !important; }
 
   .scene-scroll {
     flex: 1;
@@ -2081,7 +2222,7 @@
   }
   .verdict-pill.lv-block {
     background: rgba(239, 68, 68, 0.16);
-    color: #f87171;
+    color: var(--danger);
   }
   .rb-metrics {
     display: flex;
@@ -2118,7 +2259,7 @@
     border-color: rgba(239, 68, 68, 0.4);
   }
   .rb-metric.bad strong {
-    color: #f87171;
+    color: var(--danger);
   }
   .cov-btn {
     cursor: pointer;
@@ -2186,7 +2327,7 @@
     color: var(--ok);
   }
   .cov-row.un .cov-state {
-    color: #f87171;
+    color: var(--danger);
     font-weight: 600;
   }
   .cov-label {
@@ -2217,6 +2358,9 @@
   }
   .evk-interface {
     color: #a78bfa;
+  }
+  :global([data-theme="light"]) .evk-interface {
+    color: #6d28d9;
   }
   .evk-manual {
     color: var(--warn);
@@ -2252,7 +2396,7 @@
     border-color: rgba(46, 196, 141, 0.4);
   }
   .evb.bad {
-    color: #f87171;
+    color: var(--danger);
     border-color: rgba(239, 68, 68, 0.4);
   }
   .evb.dim,

@@ -250,6 +250,30 @@ function mdCell(raw: string): string {
   return (raw || "-").replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>").trim() || "-";
 }
 
+/** UTF-8 安全的 Base64 编码（Markdown 隐藏回填注释用，避免中文乱码）。 */
+function base64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+/** 生成 Markdown 隐藏回填注释，Pulse 导入时可还原报告与条目（与 Rust 端 BACKFILL_MD_PREFIX 对齐）。 */
+export function buildBackfillComment(report: SelfTestReport, items: SelfTestItem[]): string {
+  const payload = {
+    kind: "pulse-selftest-backfill",
+    version: 1,
+    exportedAt: Date.now(),
+    report,
+    items,
+    images: {},
+  };
+  return `<!-- pulse-selftest-backfill:${base64Utf8(JSON.stringify(payload))} -->`;
+}
+
 /** 生成适合贴进 GitLab/GitHub/飞书 PR 描述的精简 Markdown（风险置顶，完整明细放 details 折叠） */
 export function buildPrMarkdown(
   report: SelfTestReport,
@@ -257,6 +281,8 @@ export function buildPrMarkdown(
   opts: {
     ifaceLabelOf?: (id: string) => string;
     casesById?: Map<string, TestCase>;
+    /** 导出 Markdown 文件时附上隐藏回填数据；复制 PR 摘要时保持精简不附带 */
+    embedBackfill?: boolean;
   } = {},
 ): string {
   const sum = computeReviewSummary(report, items);
@@ -341,6 +367,10 @@ export function buildPrMarkdown(
     lines.push("");
   }
   lines.push("</details>");
+  if (opts.embedBackfill) {
+    lines.push("");
+    lines.push(buildBackfillComment(report, items));
+  }
   return lines.join("\n");
 }
 

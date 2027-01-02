@@ -1,4 +1,5 @@
 //! 自测报告模块：报告 / 场景条目（分类、优先级、场景步骤）CRUD、截图磁盘存取与单文件 HTML 报告导出。
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -474,6 +475,512 @@ pub fn delete_item(conn: &Connection, dir: &Path, id: &str) -> PulseResult<()> {
     Ok(())
 }
 
+// ===================== 回填数据（HTML / Markdown 往返） =====================
+
+const BACKFILL_KIND: &str = "pulse-selftest-backfill";
+const BACKFILL_VERSION: u32 = 1;
+const BACKFILL_HTML_ID: &str = "pulse-selftest-backfill";
+const BACKFILL_MD_PREFIX: &str = "<!-- pulse-selftest-backfill:";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SelfTestBackfillPayload {
+    pub kind: String,
+    pub version: u32,
+    pub exported_at: i64,
+    pub report: SelfTestReport,
+    pub items: Vec<SelfTestItem>,
+    /// 截图文件名 → data URL（HTML 导出时内嵌，Markdown 导出不含）
+    pub images: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfTestImportResult {
+    pub report: SelfTestReport,
+    pub items: Vec<SelfTestItem>,
+    /// 从 HTML 内嵌数据恢复的截图数量
+    pub images_restored: usize,
+    /// 因接口 / 用例已不存在而清理的绑定数量
+    pub missing_bindings: usize,
+}
+
+fn collect_images_for_payload(items: &[SelfTestItem], dir: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for it in items {
+        for s in &it.steps {
+            for name in &s.images {
+                if map.contains_key(name) {
+                    continue;
+                }
+                if let Ok(url) = read_image_data_url(dir, name) {
+                    map.insert(name.clone(), url);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_backfill_json(report: &SelfTestReport, items: &[SelfTestItem], dir: &Path, with_images: bool) -> String {
+    let payload = SelfTestBackfillPayload {
+        kind: BACKFILL_KIND.into(),
+        version: BACKFILL_VERSION,
+        exported_at: now_ms(),
+        report: report.clone(),
+        items: items.to_vec(),
+        images: if with_images { collect_images_for_payload(items, dir) } else { HashMap::new() },
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
+}
+
+/// 内嵌到 `<script type="application/json">`：把 `<` 转义为 `\u003c`，避免内容中的 `</script>` 提前闭合标签。
+fn html_inline_json(raw: &str) -> String {
+    raw.replace('<', "\\u003c")
+}
+
+/// 从导出的 HTML 或 Markdown 中提取回填 JSON（HTML 用 script 标签，Markdown 用隐藏注释里的 base64）。
+fn extract_backfill_json(raw: &str) -> Option<String> {
+    if let Some(pos) = raw.find(BACKFILL_HTML_ID) {
+        let after = &raw[pos..];
+        if let Some(gt) = after.find('>') {
+            let start = pos + gt + 1;
+            if let Some(end) = raw[start..].find("</script>") {
+                let json = raw[start..start + end].trim();
+                if !json.is_empty() {
+                    return Some(json.to_string());
+                }
+            }
+        }
+    }
+    if let Some(pos) = raw.find(BACKFILL_MD_PREFIX) {
+        let start = pos + BACKFILL_MD_PREFIX.len();
+        if let Some(end) = raw[start..].find("-->") {
+            let b64 = raw[start..start + end].trim();
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
+fn restore_image_data_url(dir: &Path, data_url: &str) -> PulseResult<String> {
+    let mime = data_url
+        .strip_prefix("data:image/")
+        .and_then(|rest| rest.split([';', ',']).next())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "jpeg" | "jpg" => "jpg",
+        "gif" => "gif",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        _ => "png",
+    };
+    save_image_to(dir, data_url, ext)
+}
+
+/// 把导出的 HTML / Markdown 回填为一份新的自测报告（不覆盖原报告）。
+pub fn import_report_from_text(
+    conn: &Connection,
+    dir: &Path,
+    project_id: &str,
+    raw_text: &str,
+    now: i64,
+) -> PulseResult<SelfTestImportResult> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return Err(PulseError::BadInput("项目 ID 不能为空".into()));
+    }
+    db::get_project(conn, pid)?;
+    let json = extract_backfill_json(raw_text).ok_or_else(|| {
+        PulseError::BadInput("未找到回填数据：请选择由 Pulse 导出的 HTML 报告或带隐藏回填数据的 Markdown 文件".into())
+    })?;
+    let payload: SelfTestBackfillPayload =
+        serde_json::from_str(&json).map_err(|e| PulseError::BadInput(format!("回填数据解析失败：{e}")))?;
+    if payload.kind != BACKFILL_KIND {
+        return Err(PulseError::BadInput("回填数据格式不匹配".into()));
+    }
+    if payload.version > BACKFILL_VERSION {
+        return Err(PulseError::BadInput("回填数据版本高于当前应用，请升级 Pulse 后再导入".into()));
+    }
+
+    // 生成新报告，名称追加「（回填）」便于与原报告区分
+    let mut report = payload.report;
+    let base_name = if report.name.trim().is_empty() { "自测报告".to_string() } else { report.name.trim().to_string() };
+    report.id = String::new();
+    report.project_id = pid.to_string();
+    report.name = if base_name.ends_with("（回填）") { base_name } else { format!("{base_name}（回填）") };
+    report.created_at = 0;
+    report.updated_at = 0;
+    let saved_report = save_report(conn, report, now)?;
+
+    // 当前项目仍存在的接口 / 用例，用于清理悬空绑定
+    let mut iface_ids: HashSet<String> = HashSet::new();
+    {
+        let mut st = conn.prepare("SELECT id FROM interfaces WHERE project_id = ?1")?;
+        for row in st.query_map(params![pid], |r| r.get::<_, String>(0))? {
+            iface_ids.insert(row?);
+        }
+    }
+    let mut case_ids: HashSet<String> = HashSet::new();
+    {
+        let mut st = conn.prepare("SELECT id FROM cases WHERE project_id = ?1")?;
+        for row in st.query_map(params![pid], |r| r.get::<_, String>(0))? {
+            case_ids.insert(row?);
+        }
+    }
+
+    let mut images_restored = 0usize;
+    let mut missing_bindings = 0usize;
+    let mut saved_items = Vec::new();
+    for (idx, mut it) in payload.items.into_iter().enumerate() {
+        it.id = String::new();
+        it.report_id = saved_report.id.clone();
+        it.project_id = pid.to_string();
+        it.created_at = 0;
+        it.updated_at = 0;
+        if it.sort_order <= 0 {
+            it.sort_order = (idx + 1) as i64;
+        }
+        for s in it.steps.iter_mut() {
+            s.id = String::new();
+            let mut next_images = Vec::new();
+            for name in &s.images {
+                if let Some(data_url) = payload.images.get(name) {
+                    // HTML 内嵌截图：重新落盘并换成新文件名（跨机器回填也能恢复）
+                    if let Ok(new_name) = restore_image_data_url(dir, data_url) {
+                        next_images.push(new_name);
+                        images_restored += 1;
+                    }
+                } else if let Some(safe) = safe_file_name(name) {
+                    // 同机回填（Markdown 或截图文件仍在）：保留原文件名，缺失则丢弃悬空引用
+                    if dir.join(&safe).is_file() {
+                        next_images.push(safe);
+                    }
+                }
+            }
+            s.images = next_images;
+            if !s.case_id.is_empty() && !case_ids.contains(&s.case_id) {
+                s.case_id.clear();
+                missing_bindings += 1;
+            }
+            if !s.interface_id.is_empty() && !iface_ids.contains(&s.interface_id) {
+                s.interface_id.clear();
+                missing_bindings += 1;
+            }
+        }
+        saved_items.push(save_item(conn, it, now)?);
+    }
+    Ok(SelfTestImportResult { report: saved_report, items: saved_items, images_restored, missing_bindings })
+}
+
+// ===================== 整套测试计划一键导入 =====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunImportResult {
+    pub report_id: String,
+    pub created: Vec<SelfTestItem>,
+    /// 因报告中已存在相同用例 / 接口而跳过的数量
+    pub skipped_existing: usize,
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn run_assert_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "status" => "HTTP 状态码",
+        "statusRange" => "状态码范围",
+        "jsonPath" => "JSON 路径",
+        "header" => "响应头",
+        "cookie" => "响应 Cookie",
+        "duration" => "耗时(ms)",
+        "text" => "响应文本",
+        "regex" => "正则匹配",
+        "schema" => "响应契约",
+        _ => "断言",
+    }
+}
+
+/// 把测试计划执行报告里的断言结果转成人话「预期结果」。
+fn expected_from_run_assertions(assertions: &[crate::cases::AssertionResult]) -> String {
+    if assertions.is_empty() {
+        return "接口返回正常业务结果（HTTP 2xx，响应符合业务预期）".into();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for a in assertions.iter().take(6) {
+        if a.passed || a.expected.trim().is_empty() {
+            if !a.message.trim().is_empty() {
+                parts.push(a.message.trim().to_string());
+            }
+        } else {
+            parts.push(format!("{} 期望 {}", run_assert_kind_label(&a.kind), a.expected.trim()));
+        }
+    }
+    let mut text = parts.join("；");
+    if assertions.len() > 6 {
+        text.push_str(&format!(" 等 {} 条断言", assertions.len()));
+    }
+    if text.trim().is_empty() {
+        "接口返回正常业务结果".into()
+    } else {
+        clip_chars(&text, 500)
+    }
+}
+
+/// 把一次测试计划执行报告（整套计划的结果）按模块分类导入为自测场景，并带入实测结果与证据。
+pub fn import_items_from_run(
+    conn: &Connection,
+    report_id: &str,
+    run_id: &str,
+    only_failed: bool,
+    skip_existing: bool,
+    now: i64,
+) -> PulseResult<RunImportResult> {
+    let report = get_report(conn, report_id.trim())?;
+    let detail = crate::runner::get_run(conn, run_id.trim())?;
+    if detail.run.project_id != report.project_id {
+        return Err(PulseError::BadInput("该测试报告与当前自测报告不属于同一项目".into()));
+    }
+    let pid = report.project_id.clone();
+
+    // 目录 / 接口 / 用例 / 环境 的名称映射：分类优先取接口所属目录
+    let mut folder_names: HashMap<String, String> = HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT id, name FROM folders WHERE project_id = ?1")?;
+        for row in st.query_map(params![pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, name) = row?;
+            folder_names.insert(id, name);
+        }
+    }
+    let mut iface_map: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT id, name, method, folder_id FROM interfaces WHERE project_id = ?1")?;
+        for row in st.query_map(params![pid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })? {
+            let (id, name, method, folder_id) = row?;
+            iface_map.insert(id, (name, method, folder_id));
+        }
+    }
+    let mut case_map: HashMap<String, String> = HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT id, category FROM cases WHERE project_id = ?1")?;
+        for row in st.query_map(params![pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, cat) = row?;
+            case_map.insert(id, cat);
+        }
+    }
+    let env_snapshot: String = detail
+        .run
+        .env_id
+        .as_deref()
+        .and_then(|eid| {
+            conn.query_row("SELECT name FROM environments WHERE id = ?1", params![eid], |r| r.get::<_, String>(0))
+                .optional()
+                .ok()
+                .flatten()
+        })
+        .filter(|s: &String| !s.trim().is_empty())
+        .unwrap_or_else(|| detail.run.name.clone());
+
+    // 已存在项去重（按用例 ID / 接口 ID）
+    let existing = list_items(conn, &report.id)?;
+    let mut existing_case_ids: HashSet<String> = HashSet::new();
+    let mut existing_iface_ids: HashSet<String> = HashSet::new();
+    for it in &existing {
+        for s in &it.steps {
+            if !s.case_id.is_empty() {
+                existing_case_ids.insert(s.case_id.clone());
+            } else if !s.interface_id.is_empty() {
+                existing_iface_ids.insert(s.interface_id.clone());
+            }
+        }
+    }
+
+    let mut created: Vec<SelfTestItem> = Vec::new();
+    let mut skipped_existing = 0usize;
+    for ri in &detail.items {
+        if only_failed && ri.ok {
+            continue;
+        }
+        let cid = ri.case_id.clone().unwrap_or_default();
+        let iid = ri.interface_id.clone().unwrap_or_default();
+        if skip_existing {
+            if !cid.is_empty() && existing_case_ids.contains(&cid) {
+                skipped_existing += 1;
+                continue;
+            }
+            if cid.is_empty() && !iid.is_empty() && existing_iface_ids.contains(&iid) {
+                skipped_existing += 1;
+                continue;
+            }
+        }
+        let iface = iface_map.get(&iid);
+        let keep_case = if !cid.is_empty() && case_map.contains_key(&cid) { cid.clone() } else { String::new() };
+        let keep_iface = if iface.is_some() { iid.clone() } else { String::new() };
+        let category = iface
+            .and_then(|(_, _, fid)| fid.as_deref())
+            .and_then(|fid| folder_names.get(fid))
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                if keep_case.is_empty() {
+                    None
+                } else {
+                    case_map.get(&keep_case).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                }
+            })
+            .unwrap_or_else(|| "接口自测".to_string());
+        let title = if !ri.name.trim().is_empty() {
+            ri.name.trim().to_string()
+        } else {
+            let from_iface = iface.map(|(n, _, _)| n.trim().to_string()).unwrap_or_default();
+            if !from_iface.is_empty() {
+                from_iface
+            } else {
+                format!("{} {}", ri.method, ri.url).trim().to_string()
+            }
+        };
+        let title = if title.is_empty() { format!("测试计划项 #{}", ri.seq) } else { clip_chars(&title, 160) };
+        let method = if ri.method.trim().is_empty() {
+            iface.map(|(_, m, _)| m.clone()).unwrap_or_else(|| "GET".into())
+        } else {
+            ri.method.trim().to_uppercase()
+        };
+        let url = ri.url.trim().to_string();
+        let display_url = if url.is_empty() { "/" } else { &url };
+        let action = if !keep_case.is_empty() {
+            format!("执行测试用例「{}」（{} {}）并核对断言结果", title, method, display_url)
+        } else if !keep_iface.is_empty() {
+            format!("调用接口「{}」（{} {}）", title, method, display_url)
+        } else {
+            format!("执行测试计划项「{}」（{} {}）", title, method, display_url)
+        };
+
+        let assert_total = ri.assertions.len() as i64;
+        let assert_pass = ri.assertions.iter().filter(|a| a.passed).count() as i64;
+        let failed_msgs: Vec<String> = ri.assertions.iter().filter(|a| !a.passed).map(|a| a.message.clone()).collect();
+        let assert_fail_msg = clip_chars(&failed_msgs.join("；"), 240);
+        let status = if ri.ok { "pass" } else if ri.error.is_some() { "block" } else { "fail" };
+        let http = ri.status.unwrap_or(0);
+        let actual = if ri.ok {
+            let mut t = format!("HTTP {} · {:.0}ms", http, ri.total_ms.round());
+            if assert_total > 0 {
+                t.push_str(&format!(" · 断言 {}/{} 通过", assert_pass, assert_total));
+            }
+            t
+        } else if let Some(err) = ri.error.as_ref().filter(|e| !e.trim().is_empty()) {
+            clip_chars(&format!("执行错误：{}", err.trim()), 400)
+        } else {
+            let mut t = format!("未通过：HTTP {} · {:.0}ms", http, ri.total_ms.round());
+            if !assert_fail_msg.is_empty() {
+                t.push_str(&format!(" · {}", assert_fail_msg));
+            }
+            clip_chars(&t, 400)
+        };
+
+        let mut ev_lines: Vec<String> = vec![
+            format!("测试计划报告：{}（{}）", detail.run.name, fmt_ts(detail.run.created_at)),
+            format!("实际请求：{} {}", method, display_url),
+            format!(
+                "响应结果：HTTP {} · {:.0}ms · {}",
+                http,
+                ri.total_ms.round(),
+                if ri.ok { "通过" } else { "未通过" }
+            ),
+        ];
+        if let Some(err) = ri.error.as_ref().filter(|e| !e.trim().is_empty()) {
+            ev_lines.push(format!("执行错误：{err}"));
+        }
+        if assert_total > 0 {
+            ev_lines.push(format!("断言：{}/{} 通过", assert_pass, assert_total));
+            for a in &ri.assertions {
+                ev_lines.push(format!(
+                    "{} {}：{}",
+                    if a.passed { "[PASS]" } else { "[FAIL]" },
+                    run_assert_kind_label(&a.kind),
+                    a.message
+                ));
+            }
+        } else {
+            ev_lines.push("断言：未配置断言（仅按执行结果判定）".into());
+        }
+        for x in &ri.extracts {
+            ev_lines.push(format!(
+                "提取 {} = {}（{}）{}",
+                x.variable,
+                x.value,
+                x.scope,
+                if x.ok { "" } else { " 失败" }
+            ));
+        }
+        if !ri.response_preview.trim().is_empty() {
+            ev_lines.push("--- 响应片段 ---".into());
+            ev_lines.push(clip_chars(ri.response_preview.trim(), 1200));
+        }
+
+        let step = SelfTestStep {
+            id: String::new(),
+            action,
+            expected: expected_from_run_assertions(&ri.assertions),
+            actual,
+            status: status.into(),
+            note: String::new(),
+            interface_id: keep_iface.clone(),
+            case_id: keep_case.clone(),
+            exec_source: if !keep_case.is_empty() {
+                "case".into()
+            } else if !keep_iface.is_empty() {
+                "interface".into()
+            } else {
+                String::new()
+            },
+            last_run_at: detail.run.created_at,
+            http_status: http as i64,
+            duration_ms: (ri.total_ms * 10.0).round() / 10.0,
+            assert_total,
+            assert_pass,
+            assert_fail_msg,
+            final_url: url,
+            env_snapshot: env_snapshot.clone(),
+            evidence: ev_lines.join("\n"),
+            images: Vec::new(),
+        };
+        let item = SelfTestItem {
+            id: String::new(),
+            report_id: report.id.clone(),
+            project_id: pid.clone(),
+            category: clip_chars(category.trim(), 60),
+            title,
+            priority: "P1".into(),
+            status: status.into(),
+            precondition: String::new(),
+            note: ri.error.as_ref().map(|e| clip_chars(e.trim(), 200)).unwrap_or_default(),
+            steps: vec![step],
+            sort_order: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        created.push(save_item(conn, item, now)?);
+    }
+    Ok(RunImportResult { report_id: report.id, created, skipped_existing })
+}
+
 // ===================== HTML 单文件报告导出 =====================
 
 fn esc(s: &str) -> String {
@@ -816,6 +1323,8 @@ pub fn build_selftest_html_with_scope(
         if report.meta.branch.is_empty() { String::new() } else { format!("<span><b>Git 分支：</b><code>{}</code></span>", esc(&report.meta.branch)) },
         if report.meta.commit_sha.is_empty() { String::new() } else { format!("<span><b>Commit：</b><code>{}</code></span>", esc(&report.meta.commit_sha)) }
     );
+    // 隐藏回填数据：Pulse 可读取该 JSON 将 HTML 报告还原为可编辑自测报告（含内嵌截图）
+    let backfill_json = html_inline_json(&build_backfill_json(report, items, dir, true));
 
     format!(
         r#"<!DOCTYPE html>
@@ -910,7 +1419,9 @@ table.steps td {{ border: 1px solid #e5e7eb; padding: 8px 10px; vertical-align: 
 <table class="sum"><thead><tr><th>分类</th><th style="width:12%">场景数</th><th style="width:12%">通过</th><th style="width:12%">不通过</th><th style="width:12%">阻塞</th><th style="width:12%">通过率</th></tr></thead><tbody>{cat_rows}</tbody></table>
 </div>
 {sections}
-</div></body></html>"#,
+</div>
+<script type="application/json" id="pulse-selftest-backfill">{backfill_json}</script>
+</body></html>"#,
         title = esc(&report.name),
         ver = esc(if report.version.is_empty() { "-" } else { &report.version }),
         env = esc(if report.env_label.is_empty() { "-" } else { &report.env_label }),
@@ -937,6 +1448,7 @@ table.steps td {{ border: 1px solid #e5e7eb; padding: 8px 10px; vertical-align: 
         scope_html = scope_html,
         cat_rows = if cat_rows.is_empty() { "<tr><td colspan=\"6\">暂无场景</td></tr>".into() } else { cat_rows },
         sections = if sections.is_empty() { "<p style=\"color:#6b7280\">暂无场景条目</p>".into() } else { sections },
+        backfill_json = backfill_json,
     )
 }
 
@@ -1123,6 +1635,30 @@ pub fn build_selftest_csv(items: &[SelfTestItem]) -> String {
         out.push_str("\r\n");
     }
     out
+}
+
+#[tauri::command]
+pub fn import_selftest_from_run(
+    state: State<'_, AppState>,
+    report_id: String,
+    run_id: String,
+    only_failed: bool,
+    skip_existing: bool,
+) -> PulseResult<RunImportResult> {
+    let conn = lock_db(&state)?;
+    import_items_from_run(&conn, &report_id, &run_id, only_failed, skip_existing, now_ms())
+}
+
+#[tauri::command]
+pub fn import_selftest_report(state: State<'_, AppState>, project_id: String, path: String) -> PulseResult<SelfTestImportResult> {
+    let p = path.trim();
+    if p.is_empty() {
+        return Err(PulseError::BadInput("导入文件路径不能为空".into()));
+    }
+    let raw = fs::read_to_string(p).map_err(|e| PulseError::NotFound(format!("读取回填文件失败：{e}")))?;
+    let conn = lock_db(&state)?;
+    let dir = image_dir(&state.data_dir);
+    import_report_from_text(&conn, &dir, &project_id, &raw, now_ms())
 }
 
 #[tauri::command]
@@ -1322,5 +1858,225 @@ mod tests {
         assert!(html.contains("测试 &lt;script&gt;"));
         assert!(html.contains("分类：B类") && html.contains("分类：A类"));
         assert!(html.contains("pri-P0") && html.contains("pri-P2"));
+    }
+
+    #[test]
+    fn html_and_markdown_backfill_roundtrip_restores_report_items_and_images() {
+        let conn = setup_db();
+        let r = save_report(
+            &conn,
+            SelfTestReport {
+                id: String::new(),
+                project_id: "p1".into(),
+                name: "支付回归".into(),
+                version: "v2.0".into(),
+                env_label: "SIT".into(),
+                author: "李四".into(),
+                status: "done".into(),
+                summary_note: "总结".into(),
+                meta: SelfTestReportMeta {
+                    branch: "feat/pay".into(),
+                    commit_sha: "abc1234".into(),
+                    scope_note: "改动说明".into(),
+                    risk_note: "风险说明".into(),
+                    verdict: "risk".into(),
+                    scope_interface_ids: vec!["if-1".into()],
+                },
+                created_at: 0,
+                updated_at: 0,
+            },
+            100,
+        )
+        .unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!("pulse-st-backfill-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let png_1px = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let fname = save_image_to(&tmp_dir, png_1px, "png").unwrap();
+        let item = save_item(
+            &conn,
+            SelfTestItem {
+                id: String::new(),
+                report_id: r.id.clone(),
+                project_id: "p1".into(),
+                category: "支付".into(),
+                title: "微信下单".into(),
+                priority: "P0".into(),
+                status: "fail".into(),
+                precondition: "已登录".into(),
+                note: "需关注".into(),
+                steps: vec![SelfTestStep {
+                    id: String::new(),
+                    action: "调用下单".into(),
+                    expected: "HTTP 200".into(),
+                    actual: "HTTP 500".into(),
+                    status: "fail".into(),
+                    note: "步骤备注".into(),
+                    interface_id: String::new(),
+                    case_id: String::new(),
+                    exec_source: "case".into(),
+                    last_run_at: 1710000000000,
+                    http_status: 500,
+                    duration_ms: 88.5,
+                    assert_total: 2,
+                    assert_pass: 1,
+                    assert_fail_msg: "code 期望 0".into(),
+                    final_url: "https://sit.example.com/pay".into(),
+                    env_snapshot: "SIT".into(),
+                    evidence: "断言 1/2\n</script><script>alert(1)</script>".into(),
+                    images: vec![fname.clone()],
+                }],
+                sort_order: 1,
+                created_at: 0,
+                updated_at: 0,
+            },
+            200,
+        )
+        .unwrap();
+
+        // HTML 导出：隐藏回填 JSON 必须转义 `</script>`，且能完整还原（含截图重新落盘）
+        let html = build_selftest_html_with_scope(&r, std::slice::from_ref(&item), &tmp_dir, &HashMap::new(), &HashMap::new());
+        assert!(html.contains(BACKFILL_HTML_ID));
+        assert!(!html.contains("</script><script>alert(1)</script>"));
+        let imported = import_report_from_text(&conn, &tmp_dir, "p1", &html, 500).unwrap();
+        assert_eq!(imported.report.name, "支付回归（回填）");
+        assert_eq!(imported.report.version, "v2.0");
+        assert_eq!(imported.report.meta.branch, "feat/pay");
+        assert_eq!(imported.report.meta.scope_interface_ids, vec!["if-1".to_string()]);
+        assert_eq!(imported.items.len(), 1);
+        assert_eq!(imported.images_restored, 1);
+        let got = &imported.items[0];
+        assert_eq!(got.title, "微信下单");
+        assert_eq!(got.status, "fail");
+        assert_eq!(got.priority, "P0");
+        assert_eq!(got.steps[0].assert_pass, 1);
+        assert_eq!(got.steps[0].http_status, 500);
+        assert!(got.steps[0].evidence.contains("</script><script>alert(1)</script>"));
+        assert_eq!(got.steps[0].images.len(), 1);
+        assert_ne!(got.steps[0].images[0], fname, "内嵌截图应重新落盘为新文件名");
+        assert!(tmp_dir.join(&got.steps[0].images[0]).is_file());
+
+        // Markdown 回填：隐藏注释中的 base64 JSON 可还原报告与条目
+        let payload_json = build_backfill_json(&r, std::slice::from_ref(&item), &tmp_dir, false);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload_json.as_bytes());
+        let md = format!("## 自测报告：支付回归\n\n正文\n\n{BACKFILL_MD_PREFIX}{b64} -->\n");
+        let imported_md = import_report_from_text(&conn, &tmp_dir, "p1", &md, 600).unwrap();
+        assert_eq!(imported_md.report.name, "支付回归（回填）");
+        assert_eq!(imported_md.items.len(), 1);
+        assert_eq!(imported_md.items[0].steps[0].evidence, item.steps[0].evidence);
+        // Markdown 未内嵌截图数据：同机目录仍有原截图时保留原文件名
+        assert_eq!(imported_md.items[0].steps[0].images, vec![fname.clone()]);
+
+        // 非 Pulse 导出的 HTML / 无回填数据应给出明确错误
+        let err = import_report_from_text(&conn, &tmp_dir, "p1", "<html><body>plain</body></html>", 700).unwrap_err();
+        assert!(matches!(err, PulseError::BadInput(ref m) if m.contains("未找到回填数据")));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn plan_run_import_groups_by_folder_and_carries_results() {
+        let conn = setup_db();
+        conn.execute_batch(
+            "INSERT INTO folders (id, project_id, parent_id, name, sort_order, created_at, updated_at) VALUES ('f1','p1',NULL,'订单模块',0,1,1);
+             INSERT INTO interfaces (id, project_id, name, method, url, folder_id, created_at, updated_at) VALUES ('i1','p1','创建订单','POST','https://sit.example.com/order','f1',1,1);
+             INSERT INTO interfaces (id, project_id, name, method, url, folder_id, created_at, updated_at) VALUES ('i2','p1','查询库存','GET','https://sit.example.com/stock',NULL,1,1);
+             INSERT INTO cases (id, project_id, interface_id, name, category, created_at, updated_at) VALUES ('c1','p1','i1','负向-库存不足','负向',1,1);
+             INSERT INTO runs (id, project_id, name, env_id, config, total, passed, failed, errors, duration_ms, created_at)
+               VALUES ('r1','p1','测试计划（3 项）',NULL,'{}',3,1,1,1,321.5,1710000000000);
+             INSERT INTO run_items (id, run_id, seq, interface_id, case_id, name, method, url, status, ttfb_ms, total_ms, size_bytes, ok, error, assertions_json, extracts_json, request_json, response_preview)
+               VALUES ('ri1','r1',1,'i1','c1','负向-库存不足','POST','https://sit.example.com/order',200,10.0,45.0,100,1,NULL,
+                 '[{\"assertionId\":\"a1\",\"kind\":\"status\",\"passed\":true,\"message\":\"状态码等于 200\",\"actual\":\"200\",\"expected\":\"200\"}]',
+                 '[{\"variable\":\"orderId\",\"value\":\"O-1\",\"scope\":\"temp\",\"ok\":true,\"message\":\"已提取变量 orderId\"}]',
+                 '{}','{\"code\":0}');
+             INSERT INTO run_items (id, run_id, seq, interface_id, case_id, name, method, url, status, ttfb_ms, total_ms, size_bytes, ok, error, assertions_json, extracts_json, request_json, response_preview)
+               VALUES ('ri2','r1',2,'i2',NULL,'查询库存','GET','https://sit.example.com/stock',502,12.0,80.0,50,0,NULL,
+                 '[{\"assertionId\":\"a2\",\"kind\":\"jsonPath\",\"passed\":false,\"message\":\"JSON路径 $.code 应等于 0，实际为 500\",\"actual\":\"500\",\"expected\":\"0\"}]',
+                 '[]','{}','{\"code\":500}');
+             INSERT INTO run_items (id, run_id, seq, interface_id, case_id, name, method, url, status, ttfb_ms, total_ms, size_bytes, ok, error, assertions_json, extracts_json, request_json, response_preview)
+               VALUES ('ri3','r1',3,'ghost',NULL,'已删除接口','GET','https://sit.example.com/old',NULL,0,0,0,0,'连接超时','[]','[]','{}','');",
+        )
+        .unwrap();
+        let report = save_report(
+            &conn,
+            SelfTestReport {
+                id: String::new(),
+                project_id: "p1".into(),
+                name: "提测自测".into(),
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+
+        // 首次全量导入：3 项全部成组导入，并带入结果、断言、证据
+        let res = import_items_from_run(&conn, &report.id, "r1", false, true, 200).unwrap();
+        assert_eq!(res.created.len(), 3);
+        assert_eq!(res.skipped_existing, 0);
+        let pass_item = res.created.iter().find(|i| i.title == "负向-库存不足").unwrap();
+        assert_eq!(pass_item.category, "订单模块", "分类优先取接口所属目录");
+        assert_eq!(pass_item.status, "pass");
+        assert_eq!(pass_item.steps[0].case_id, "c1");
+        assert_eq!(pass_item.steps[0].interface_id, "i1");
+        assert_eq!(pass_item.steps[0].exec_source, "case");
+        assert_eq!(pass_item.steps[0].http_status, 200);
+        assert_eq!(pass_item.steps[0].assert_total, 1);
+        assert_eq!(pass_item.steps[0].assert_pass, 1);
+        assert_eq!(pass_item.steps[0].last_run_at, 1710000000000);
+        assert!(pass_item.steps[0].evidence.contains("测试计划报告：测试计划（3 项）"));
+        assert!(pass_item.steps[0].evidence.contains("[PASS] HTTP 状态码：状态码等于 200"));
+        assert!(pass_item.steps[0].evidence.contains("提取 orderId = O-1"));
+
+        let fail_item = res.created.iter().find(|i| i.title == "查询库存").unwrap();
+        assert_eq!(fail_item.category, "接口自测");
+        assert_eq!(fail_item.status, "fail");
+        assert_eq!(fail_item.steps[0].assert_pass, 0);
+        assert!(fail_item.steps[0].actual.contains("未通过"));
+        assert!(fail_item.steps[0].assert_fail_msg.contains("应等于 0"));
+
+        let err_item = res.created.iter().find(|i| i.title == "已删除接口").unwrap();
+        assert_eq!(err_item.status, "block");
+        assert_eq!(err_item.steps[0].interface_id, "", "已删除接口的绑定应被清理");
+        assert!(err_item.steps[0].actual.contains("执行错误：连接超时"));
+        assert!(err_item.steps[0].evidence.contains("执行错误：连接超时"));
+
+        // 去重：已有用例/接口的项跳过；无法识别绑定的历史项仍可导入
+        let again = import_items_from_run(&conn, &report.id, "r1", false, true, 300).unwrap();
+        assert_eq!(again.created.len(), 1);
+        assert_eq!(again.skipped_existing, 2);
+        assert_eq!(again.created[0].title, "已删除接口");
+
+        // 仅导入未通过项：新报告只含 fail + block 两项
+        let report2 = save_report(
+            &conn,
+            SelfTestReport { id: String::new(), project_id: "p1".into(), name: "只导未通过".into(), ..Default::default() },
+            400,
+        )
+        .unwrap();
+        let failed_only = import_items_from_run(&conn, &report2.id, "r1", true, true, 500).unwrap();
+        assert_eq!(failed_only.created.len(), 2);
+        assert!(failed_only.created.iter().all(|i| i.status != "pass"));
+
+        // 跨项目报告拒绝导入
+        crate::db::insert_project(
+            &conn,
+            &Project {
+                id: "p2".into(),
+                name: "项目二".into(),
+                description: String::new(),
+                icon: String::new(),
+                created_at: 1,
+                updated_at: 1,
+                interface_count: 0,
+                environment_count: 0,
+            },
+        )
+        .unwrap();
+        let report_p2 = save_report(
+            &conn,
+            SelfTestReport { id: String::new(), project_id: "p2".into(), name: "其他项目".into(), ..Default::default() },
+            600,
+        )
+        .unwrap();
+        let cross = import_items_from_run(&conn, &report_p2.id, "r1", false, true, 700);
+        assert!(matches!(cross, Err(PulseError::BadInput(ref m)) if m.contains("不属于同一项目")));
     }
 }

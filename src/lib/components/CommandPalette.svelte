@@ -62,6 +62,69 @@
         app.expandAllFolders();
       },
     },
+    {
+      id: "goto-realtime",
+      label: "打开实时调试（SSE / WebSocket）",
+      icon: "zap",
+      run: () => {
+        app.closePalette();
+        app.setModule("realtime");
+      },
+    },
+    {
+      id: "goto-test",
+      label: "打开测试中心",
+      icon: "flask",
+      run: () => {
+        app.closePalette();
+        app.setModule("test");
+      },
+    },
+    {
+      id: "goto-mock",
+      label: "打开 Mock 服务",
+      icon: "server",
+      run: () => {
+        app.closePalette();
+        app.setModule("mock");
+      },
+    },
+    {
+      id: "goto-selftest",
+      label: "打开自测报告",
+      icon: "clipboardCheck",
+      run: () => {
+        app.closePalette();
+        app.setModule("selftest");
+      },
+    },
+    {
+      id: "goto-tools",
+      label: "打开工具箱",
+      icon: "wrench",
+      run: () => {
+        app.closePalette();
+        app.setModule("tools");
+      },
+    },
+    {
+      id: "goto-settings",
+      label: "打开设置",
+      icon: "sliders",
+      run: () => {
+        app.closePalette();
+        app.setModule("settings");
+      },
+    },
+    {
+      id: "favorite-current",
+      label: "收藏当前请求",
+      icon: "star",
+      run: () => {
+        app.closePalette();
+        void app.favoriteCurrentRequest();
+      },
+    },
   ];
 
   const q = $derived(query.trim());

@@ -15,6 +15,8 @@
     value: string;
     description: string;
     enabled: boolean;
+    /** 敏感变量：界面掩码显示，导出时可剔除 */
+    secret: boolean;
     dirty: boolean;
     saving: boolean;
   }
@@ -56,6 +58,7 @@
         value: v.value,
         description: v.description ?? "",
         enabled: v.enabled !== false,
+        secret: !!v.secret,
         dirty: false,
         saving: false,
       }));
@@ -77,6 +80,7 @@
       value: "",
       description: "",
       enabled: true,
+      secret: false,
       dirty: true,
       saving: false,
     });
@@ -102,6 +106,7 @@
       value: row.value,
       description: row.description,
       enabled: row.enabled,
+      secret: row.secret,
       sortOrder: 0,
       createdAt: 0,
       updatedAt: 0,
@@ -114,6 +119,7 @@
     row.value = saved.value;
     row.description = saved.description ?? "";
     row.enabled = saved.enabled !== false;
+    row.secret = !!saved.secret;
     row.dirty = false;
   }
 
@@ -137,6 +143,7 @@
       value: v.value ?? "",
       enabled: v.enabled !== false,
       description: v.description ?? "",
+      secret: !!v.secret,
     }));
   }
 
@@ -271,14 +278,16 @@
           <span>键</span>
           <span>值</span>
           <span>描述</span>
+          <span class="c-en" title="敏感值：掩码显示，导出时可剔除">敏感</span>
           <span class="c-act">操作</span>
         </div>
         {#each tempRows as row, i (i)}
           <div class={["kv-row", { off: !row.enabled }]}>
             <span class="c-en"><input type="checkbox" bind:checked={row.enabled} onchange={commitTemp} aria-label="启用临时变量" /></span>
             <input class="cell" placeholder="变量名，如 token" value={row.key} oninput={(e) => { row.key = e.currentTarget.value; commitTemp(); }} spellcheck="false" autocomplete="off" aria-label="变量名" />
-            <input class="cell" placeholder="变量值" value={row.value} oninput={(e) => { row.value = e.currentTarget.value; commitTemp(); }} spellcheck="false" autocomplete="off" aria-label="变量值" />
+            <input class="cell" type={row.secret ? "password" : "text"} placeholder="变量值" value={row.value} oninput={(e) => { row.value = e.currentTarget.value; commitTemp(); }} spellcheck="false" autocomplete="off" aria-label="变量值" />
             <input class="cell desc" placeholder="说明（可选）" value={row.description ?? ""} oninput={(e) => { row.description = e.currentTarget.value; commitTemp(); }} spellcheck="false" autocomplete="off" aria-label="描述" />
+            <span class="c-en"><input type="checkbox" checked={!!row.secret} onchange={(e) => { row.secret = e.currentTarget.checked; commitTemp(); }} aria-label="敏感变量" title="敏感值：掩码显示，导出时可剔除" /></span>
             <span class="row-act">
               <button class="icon-btn sm danger del" onclick={() => removeTempRow(i)} title="删除该临时变量" aria-label="删除该临时变量">
                 <Icon name="trash" size={13} />
@@ -338,14 +347,16 @@
         <span>键</span>
         <span>值</span>
         <span>描述</span>
+        <span class="c-en" title="敏感值：掩码显示，导出时可剔除">敏感</span>
         <span class="c-act">操作</span>
       </div>
       {#each rows as row, i (row.localId)}
         <div class={["kv-row", { off: !row.enabled }]}>
           <span class="c-en"><input type="checkbox" bind:checked={row.enabled} onchange={() => (row.dirty = true)} aria-label="启用变量" /></span>
           <input class="cell" placeholder="变量名，如 baseUrl" value={row.key} oninput={(e) => { row.key = e.currentTarget.value; row.dirty = true; }} spellcheck="false" autocomplete="off" aria-label="变量名" />
-          <input class="cell" placeholder="变量值" value={row.value} oninput={(e) => { row.value = e.currentTarget.value; row.dirty = true; }} spellcheck="false" autocomplete="off" aria-label="变量值" />
+          <input class="cell" type={row.secret ? "password" : "text"} placeholder="变量值" value={row.value} oninput={(e) => { row.value = e.currentTarget.value; row.dirty = true; }} spellcheck="false" autocomplete="off" aria-label="变量值" />
           <input class="cell desc" placeholder="说明（可选）" value={row.description} oninput={(e) => { row.description = e.currentTarget.value; row.dirty = true; }} spellcheck="false" autocomplete="off" aria-label="描述" />
+          <span class="c-en"><input type="checkbox" checked={row.secret} onchange={(e) => { row.secret = e.currentTarget.checked; row.dirty = true; }} aria-label="敏感变量" title="敏感值：掩码显示，导出时可剔除" /></span>
           <span class="row-act">
             <button
               class={["icon-btn sm save-btn", { active: row.dirty }]}
@@ -380,14 +391,16 @@
         <span>键</span>
         <span>值</span>
         <span>描述</span>
+        <span class="c-en" title="敏感值：掩码显示，导出时可剔除">敏感</span>
         <span class="c-act">操作</span>
       </div>
       {#each rows as row, i (i)}
         <div class={["kv-row", { off: !row.enabled }]}>
           <span class="c-en"><input type="checkbox" bind:checked={row.enabled} onchange={() => (commonDirty = true)} aria-label="启用" /></span>
           <input class="cell" placeholder={keyPh} value={row.key} oninput={(e) => { row.key = e.currentTarget.value; commonDirty = true; }} spellcheck="false" autocomplete="off" aria-label={keyPh} />
-          <input class="cell" placeholder={valPh} value={row.value} oninput={(e) => { row.value = e.currentTarget.value; commonDirty = true; }} spellcheck="false" autocomplete="off" aria-label={valPh} />
+          <input class="cell" type={row.secret ? "password" : "text"} placeholder={valPh} value={row.value} oninput={(e) => { row.value = e.currentTarget.value; commonDirty = true; }} spellcheck="false" autocomplete="off" aria-label={valPh} />
           <input class="cell desc" placeholder="说明（可选）" value={row.description ?? ""} oninput={(e) => { row.description = e.currentTarget.value; commonDirty = true; }} spellcheck="false" autocomplete="off" aria-label="描述" />
+          <span class="c-en"><input type="checkbox" checked={!!row.secret} onchange={(e) => { row.secret = e.currentTarget.checked; commonDirty = true; }} aria-label="敏感参数" title="敏感值：掩码显示，导出时可剔除" /></span>
           <span class="row-act">
             <button class="icon-btn sm danger del" onclick={() => { rows.splice(i, 1); commonDirty = true; }} title="删除" aria-label="删除该条目">
               <Icon name="trash" size={13} />
@@ -542,7 +555,7 @@
   .kv-head,
   .kv-row {
     display: grid;
-    grid-template-columns: 34px minmax(110px, 0.9fr) minmax(130px, 1.25fr) minmax(100px, 0.9fr) 60px;
+    grid-template-columns: 34px minmax(100px, 0.9fr) minmax(120px, 1.2fr) minmax(88px, 0.8fr) 40px 60px;
     gap: var(--sp-4);
     align-items: center;
   }

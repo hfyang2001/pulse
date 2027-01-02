@@ -381,6 +381,63 @@ class LenientParser {
 }
 
 /** 容错解析任意文本，返回解析出的 JS 值与修复说明。 */
+/**
+ * 移除 JSONC 文本中的注释（单行双斜杠与块注释），保留字符串字面量与换行。
+ * 与 Rust 端 `http::strip_json_comments` 行为一致，供「设置 → 支持带注释的 JSON」格式化前清理。
+ */
+export function stripJsonComments(text: string): string {
+  if (!text || !text.includes("/")) return text;
+  let out = "";
+  let i = 0;
+  let inString = false;
+  let escaped = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (inString) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') inString = false;
+      i += 1;
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      out += c;
+      i += 1;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (i < text.length) {
+        out += "\n";
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      i += 2;
+      let prev = "";
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === "\n") out += "\n";
+        if (prev === "*" && ch === "/") {
+          i += 1;
+          break;
+        }
+        prev = ch;
+        i += 1;
+      }
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+/** 容错解析任意文本，返回解析出的 JS 值与修复说明。 */
 export function parseLenientJson(text: string): { value: unknown; notes: string[] } {
   const p = new LenientParser(text);
   const value = p.parse();

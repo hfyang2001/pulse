@@ -13,6 +13,7 @@
     type JsonObj,
   } from "../schemaTree";
   import { exampleJson } from "../schemaExample";
+  import MockValueInput from "./MockValueInput.svelte";
   import Icon from "./Icon.svelte";
   import Select from "./Select.svelte";
   import CodeEditor from "./CodeEditor.svelte";
@@ -101,7 +102,11 @@
     }
   }
 
+  // 点击「换一批」时递增，触发示例预览重新展开 {{$uuid}} 等动态变量
+  let previewTick = $state(0);
+
   const previewText = $derived.by(() => {
+    void previewTick;
     try {
       return exampleJson(JSON.stringify(rootObj));
     } catch {
@@ -156,7 +161,7 @@
           <div class="root-banner">
             <span class="rb-tag">根节点</span>
             <span class="rb-type mono">{rootObj.type === "array" ? "array" : "object"}</span>
-            <span class="rb-tip">左侧小三角展开嵌套对象/数组字段；「类型」旁的复选框勾选必填；Mock/示例写入字段默认值，中文名写入 Schema 的 title</span>
+            <span class="rb-tip">左侧小三角展开嵌套对象/数组字段；「Mock / 示例」可直接输入固定值，或点右侧箭头选择 UUID、数值、邮箱、地址等动态变量（写入 example，预览时随机生成）</span>
           </div>
         {/if}
         {#if nodes.length === 0}
@@ -246,15 +251,21 @@
                 {/if}
               </div>
               <div>
-                <input
-                  class="cell-in mono"
-                  value={node.example}
-                  placeholder={node.type === "object" || node.type === "array" ? "—" : variant === "model" ? "如 $string / 100" : "示例值"}
-                  disabled={node.type === "object" || node.type === "array"}
-                  aria-label="示例值"
-                  title={variant === "model" ? "示例值或 Mock 规则（存入字段 Schema 的 example），示例预览页可直接查看生成报文" : "示例值"}
-                  oninput={(e) => emit(updateField(rootObj, node.path, { example: e.currentTarget.value }))}
-                />
+                {#if node.type === "object" || node.type === "array"}
+                  <input class="cell-in mono" value="" placeholder="—" disabled aria-label="示例值" />
+                {:else}
+                  <MockValueInput
+                    value={node.example}
+                    onChange={(v) => emit(updateField(rootObj, node.path, { example: v }))}
+                    placeholder={variant === "model" ? "固定值 / 点击选择 Mock 变量" : "示例值 / 点击选择动态变量"}
+                    disabled={readonly}
+                    variant="cell"
+                    ariaLabel={`${node.key} 示例值`}
+                    title={variant === "model"
+                      ? "可直接输入固定字符串，或点击右侧箭头选择 UUID、数值、邮箱、地址等动态变量（存入字段 Schema 的 example，预览 / 自动生成时随机解析）"
+                      : "可直接输入固定值，或点击右侧箭头选择动态变量"}
+                  />
+                {/if}
               </div>
               {#if variant === "model"}
                 <div>
@@ -301,8 +312,13 @@
     {:else}
       <div class="example-view">
         <div class="ev-bar">
-          <span>根据当前 JSON Schema 实时生成的示例报文</span>
-          <button type="button" class="btn btn-ghost btn-sm" onclick={copyPreview}><Icon name="copy" size={11} /> 复制示例</button>
+          <span>根据当前 JSON Schema 实时生成的示例报文（<code>{"{{$uuid}}"}</code> 等动态变量每次预览随机生成）</span>
+          <div class="ev-actions">
+            <button type="button" class="btn btn-ghost btn-sm" onclick={() => (previewTick += 1)} title="重新随机生成动态变量">
+              <Icon name="refresh" size={11} /> 换一批
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick={copyPreview}><Icon name="copy" size={11} /> 复制示例</button>
+          </div>
         </div>
         <pre class="mono ev-pre">{previewText}</pre>
       </div>
@@ -542,6 +558,12 @@
     font-size: 11px;
     color: var(--text-faint);
   }
+  .ev-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
   .ev-pre {
     flex: 1;
     margin: 0;
@@ -631,10 +653,10 @@
   }
   .req-star:hover {
     background: rgba(239, 68, 68, 0.1);
-    color: #ef4444;
+    color: var(--danger);
   }
   .req-star.on {
-    color: #f43f5e;
+    color: var(--danger);
   }
   .req-dash {
     color: var(--text-faint);

@@ -11,6 +11,8 @@
     descriptionPlaceholder?: string;
     showDescription?: boolean;
     allowBulk?: boolean;
+    /** 显示「敏感」勾选列：勾选后值默认掩码显示，导出时可剔除（用于环境变量 / 公共参数） */
+    allowSecret?: boolean;
     /** 启用 Key 智能提示的预设库（如常见 Header） */
     presets?: HeaderPreset[];
     /** 启用 Value 中 {{变量}} 补全与变量值候选的可用变量名列表 */
@@ -24,6 +26,7 @@
     descriptionPlaceholder = "描述（可选）",
     showDescription = false,
     allowBulk = true,
+    allowSecret = false,
     presets = [],
     variables = [],
     onChange,
@@ -340,15 +343,16 @@
     </div>
   {:else}
     <div class="kv-table">
-      <div class={["kv-head", { withdesc: showDescription }]}>
+      <div class={["kv-head", { withdesc: showDescription, withsecret: allowSecret }]}>
         <span class="col-en">启用</span>
         <span>KEY</span>
         <span>VALUE</span>
         {#if showDescription}<span>描述</span>{/if}
+        {#if allowSecret}<span class="col-en" title="敏感值：掩码显示，导出时可剔除">敏感</span>{/if}
         <span class="col-op">操作</span>
       </div>
       {#each rows as row, i (i)}
-        <div class={["kv-row", { off: !row.enabled, withdesc: showDescription, "menu-open": Boolean(openCell && openCell.i === i) }]}>
+        <div class={["kv-row", { off: !row.enabled, withdesc: showDescription, withsecret: allowSecret, "menu-open": Boolean(openCell && openCell.i === i) }]}>
           <span class="en-cell">
             <input
               type="checkbox"
@@ -381,6 +385,7 @@
           <div class="cell-box">
             <input
               class="input input-sm cell val-input"
+              type={allowSecret && row.secret ? "password" : "text"}
               placeholder={valuePlaceholder}
               bind:value={row.value}
               oninput={() => {
@@ -412,6 +417,20 @@
               autocomplete="off"
               aria-label="描述"
             />
+          {/if}
+          {#if allowSecret}
+            <span class="en-cell">
+              <input
+                type="checkbox"
+                checked={!!row.secret}
+                onchange={(e) => {
+                  row.secret = e.currentTarget.checked;
+                  changed();
+                }}
+                aria-label="敏感值"
+                title="敏感值：掩码显示，导出时可剔除"
+              />
+            </span>
           {/if}
           <span class="op-cell">
             <button class="icon-btn sm danger rm" onclick={() => removeRow(i)} title="删除" aria-label="删除该条目">
@@ -488,6 +507,14 @@
   .kv-head.withdesc,
   .kv-row.withdesc {
     grid-template-columns: 30px minmax(78px, 0.85fr) minmax(100px, 1.4fr) minmax(70px, 0.8fr) 28px;
+  }
+  .kv-head.withsecret,
+  .kv-row.withsecret {
+    grid-template-columns: 30px minmax(88px, 0.9fr) minmax(110px, 1.5fr) 34px 28px;
+  }
+  .kv-head.withdesc.withsecret,
+  .kv-row.withdesc.withsecret {
+    grid-template-columns: 30px minmax(78px, 0.85fr) minmax(100px, 1.4fr) minmax(70px, 0.8fr) 34px 28px;
   }
   .kv-head {
     height: 28px;

@@ -38,6 +38,85 @@
   let draftCreatedAt = $state(0);
   let baselineSig = $state("");
   let addPick = $state("");
+  // P1-4：步骤控制流展开状态与拖拽排序
+  let openCtrl = $state<Record<string, boolean>>({});
+  let dragIndex = $state<number | null>(null);
+  let dragOverIndex = $state<number | null>(null);
+
+  function normalizeStep(st: ScenarioStep): ScenarioStep {
+    return {
+      ...st,
+      name: st.name ?? "",
+      enabled: st.enabled !== false,
+      condition: st.condition ?? "",
+      loopCount: st.loopCount ?? 0,
+      forEach: st.forEach ?? "",
+      itemVar: st.itemVar ?? "",
+      indexVar: st.indexVar ?? "",
+      variantId: st.variantId ?? "",
+    };
+  }
+
+  function updateStep(id: string, patch: Partial<ScenarioStep>) {
+    draftSteps = draftSteps.map((st) => (st.id === id ? { ...st, ...patch } : st));
+  }
+
+  function toggleCtrl(id: string) {
+    openCtrl = { ...openCtrl, [id]: !openCtrl[id] };
+  }
+
+  function stepCtrlSummary(st: ScenarioStep): string {
+    const parts: string[] = [];
+    if ((st.condition ?? "").trim()) parts.push("条件");
+    if ((st.loopCount ?? 0) > 1) parts.push(`×${st.loopCount}`);
+    if ((st.forEach ?? "").trim()) parts.push("ForEach");
+    return parts.join(" · ");
+  }
+
+  function variantOptionsFor(st: ScenarioStep): SelectOption[] {
+    const c = cases.find((x) => x.id === st.refId);
+    const opts: SelectOption[] = [{ value: "", label: "默认（不绑定变体）" }];
+    for (const v of c?.variants ?? []) {
+      opts.push({ value: v.id, label: v.channel ? `${v.name || "未命名变体"} · ${v.channel}` : v.name || "未命名变体" });
+    }
+    return opts;
+  }
+
+  function onStepDragStart(i: number, e: DragEvent) {
+    if (locked) {
+      e.preventDefault();
+      return;
+    }
+    dragIndex = i;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", String(i));
+    }
+  }
+
+  function onStepDragOver(i: number, e: DragEvent) {
+    if (dragIndex === null || locked) return;
+    e.preventDefault();
+    if (dragOverIndex !== i) dragOverIndex = i;
+  }
+
+  function onStepDrop(i: number, e: DragEvent) {
+    e.preventDefault();
+    const from = dragIndex;
+    dragIndex = null;
+    dragOverIndex = null;
+    if (from === null || from === i || locked) return;
+    const next = [...draftSteps];
+    const [moved] = next.splice(from, 1);
+    if (!moved) return;
+    next.splice(i, 0, moved);
+    draftSteps = next;
+  }
+
+  function onStepDragEnd() {
+    dragIndex = null;
+    dragOverIndex = null;
+  }
 
   // 运行时选择（不写入草稿，除非保存后同步默认值）
   let runEnvId = $state("");
@@ -240,12 +319,9 @@
     draftEnvId = s.envId ?? "";
     draftDatasetId = s.datasetId ?? "";
     draftStop = !!s.stopOnFailure;
-    draftSteps = (s.steps ?? []).map((st) => ({
-      ...st,
-      name: st.name ?? "",
-      enabled: st.enabled !== false,
-    }));
+    draftSteps = (s.steps ?? []).map(normalizeStep);
     draftCreatedAt = s.createdAt ?? 0;
+    openCtrl = {};
     baselineSig = currentSig();
     runEnvId = s.envId ?? "";
     runDatasetId = s.datasetId ?? "";
@@ -299,7 +375,10 @@
     } else {
       return;
     }
-    draftSteps = [...draftSteps, { id: crypto.randomUUID(), kind, refId, name: "", enabled: true }];
+    draftSteps = [
+      ...draftSteps,
+      normalizeStep({ id: crypto.randomUUID(), kind, refId, name: "", enabled: true }),
+    ];
     addPick = "";
   }
 
@@ -373,6 +452,12 @@
         refId: st.refId,
         name: (st.name || "").trim(),
         enabled: st.enabled,
+        condition: (st.condition ?? "").trim(),
+        loopCount: Math.max(0, Math.min(100, Math.round(st.loopCount ?? 0))),
+        forEach: (st.forEach ?? "").trim(),
+        itemVar: (st.itemVar ?? "").trim(),
+        indexVar: (st.indexVar ?? "").trim(),
+        variantId: (st.variantId ?? "").trim(),
       })),
       createdAt: isNew ? 0 : draftCreatedAt,
       updatedAt: 0,
@@ -389,11 +474,7 @@
       draftEnvId = saved.envId ?? "";
       draftDatasetId = saved.datasetId ?? "";
       draftStop = !!saved.stopOnFailure;
-      draftSteps = (saved.steps ?? []).map((st) => ({
-        ...st,
-        name: st.name ?? "",
-        enabled: st.enabled !== false,
-      }));
+      draftSteps = (saved.steps ?? []).map(normalizeStep);
       draftCreatedAt = saved.createdAt ?? 0;
       runEnvId = saved.envId ?? "";
       runDatasetId = saved.datasetId ?? "";
@@ -759,64 +840,168 @@
           <div class="steps-empty">
             <span class="empty-ico"><Icon name="layers" size={18} /></span>
             <p class="empty-title">还没有步骤</p>
-            <p class="hint">从下方选择用例或接口添加到场景中，按顺序执行并共享临时变量</p>
+            <p class="hint">从下方选择用例或接口添加到场景中，按顺序执行并共享临时变量；每个步骤可单独配置执行条件、循环次数与 ForEach</p>
           </div>
         {:else}
           <div class="steps">
             {#each draftSteps as st, i (st.id)}
-              <div class={["step", { off: !st.enabled }]}>
-                <span class="step-idx num">{i + 1}</span>
-                <span class={["kind-chip", st.kind === "case" ? "k-case" : "k-iface"]}>
-                  {st.kind === "case" ? "用例" : "接口"}
-                </span>
-                <div class="step-txt">
-                  <span class="step-name" title={stepPrimary(st)}>{stepPrimary(st)}</span>
-                  {#if stepSecondary(st)}
-                    <span class="step-sub" title={stepSecondary(st)}>{stepSecondary(st)}</span>
-                  {/if}
-                </div>
-                <div class="step-ops">
-                  <label class="switch step-switch" title={st.enabled ? "点击停用该步骤" : "点击启用该步骤"}>
-                    <input
-                      type="checkbox"
-                      checked={st.enabled}
-                      onchange={(e) => toggleStep(st.id, e.currentTarget.checked)}
+              <div class={["step-block", { dragging: dragIndex === i, dragover: dragOverIndex === i && dragIndex !== i }]}>
+                <div
+                  class={["step", { off: !st.enabled }]}
+                  role="listitem"
+                  draggable={!locked}
+                  ondragstart={(e) => onStepDragStart(i, e)}
+                  ondragover={(e) => onStepDragOver(i, e)}
+                  ondrop={(e) => onStepDrop(i, e)}
+                  ondragend={onStepDragEnd}
+                >
+                  <span class="drag-dots" title="拖动排序" aria-hidden="true">⋮⋮</span>
+                  <span class="step-idx num">{i + 1}</span>
+                  <span class={["kind-chip", st.kind === "case" ? "k-case" : "k-iface"]}>
+                    {st.kind === "case" ? "用例" : "接口"}
+                  </span>
+                  <div class="step-txt">
+                    <span class="step-name" title={stepPrimary(st)}>{stepPrimary(st)}</span>
+                    {#if stepSecondary(st)}
+                      <span class="step-sub" title={stepSecondary(st)}>{stepSecondary(st)}</span>
+                    {/if}
+                    {#if stepCtrlSummary(st)}
+                      <span class="step-ctrl-sum" title="该步骤已配置执行控制">
+                        <Icon name="sliders" size={10} /> {stepCtrlSummary(st)}
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="step-ops">
+                    <label class="switch step-switch" title={st.enabled ? "点击停用该步骤" : "点击启用该步骤"}>
+                      <input
+                        type="checkbox"
+                        checked={st.enabled}
+                        onchange={(e) => toggleStep(st.id, e.currentTarget.checked)}
+                        disabled={locked}
+                        aria-label="启用步骤"
+                      />
+                      <span class="track"></span>
+                    </label>
+                    <button
+                      type="button"
+                      class={["icon-btn sm", { active: openCtrl[st.id] }]}
+                      onclick={() => toggleCtrl(st.id)}
+                      title="执行条件 / 循环 / ForEach"
+                      aria-label="执行条件与循环控制"
+                    >
+                      <Icon name="sliders" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn sm"
+                      onclick={() => moveStep(i, -1)}
+                      disabled={locked || i === 0}
+                      title="上移"
+                      aria-label="上移步骤"
+                    >
+                      <Icon name="arrowUp" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn sm"
+                      onclick={() => moveStep(i, 1)}
+                      disabled={locked || i === draftSteps.length - 1}
+                      title="下移"
+                      aria-label="下移步骤"
+                    >
+                      <Icon name="arrowDown" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn sm"
+                      onclick={() => removeStep(st.id)}
                       disabled={locked}
-                      aria-label="启用步骤"
-                    />
-                    <span class="track"></span>
-                  </label>
-                  <button
-                    type="button"
-                    class="icon-btn sm"
-                    onclick={() => moveStep(i, -1)}
-                    disabled={locked || i === 0}
-                    title="上移"
-                    aria-label="上移步骤"
-                  >
-                    <Icon name="arrowUp" size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn sm"
-                    onclick={() => moveStep(i, 1)}
-                    disabled={locked || i === draftSteps.length - 1}
-                    title="下移"
-                    aria-label="下移步骤"
-                  >
-                    <Icon name="arrowDown" size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn sm"
-                    onclick={() => removeStep(st.id)}
-                    disabled={locked}
-                    title="删除步骤"
-                    aria-label="删除步骤"
-                  >
-                    <Icon name="trash" size={13} />
-                  </button>
+                      title="删除步骤"
+                      aria-label="删除步骤"
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  </div>
                 </div>
+
+                {#if st.kind === "case" && (cases.find((c) => c.id === st.refId)?.variants?.length ?? 0) > 0}
+                  <div class="step-variant">
+                    <span class="sv-lbl">用例变体</span>
+                    <div class="sv-sel">
+                      <Select
+                        value={st.variantId ?? ""}
+                        options={variantOptionsFor(st)}
+                        onchange={(v) => updateStep(st.id, { variantId: v })}
+                        size="sm"
+                        searchable={false}
+                        width="100%"
+                        ariaLabel="步骤绑定的用例变体"
+                      />
+                    </div>
+                  </div>
+                {/if}
+
+                {#if openCtrl[st.id]}
+                  <div class="step-ctrl">
+                    <label class="sc-field">
+                      <span>执行条件（空 = 总是执行）</span>
+                      <input
+                        class="input mono"
+                        value={st.condition ?? ""}
+                        oninput={(e) => updateStep(st.id, { condition: e.currentTarget.value })}
+                        placeholder={"如 status == 200；支持 && || ! contains 与 {{变量}}"}
+                        spellcheck="false"
+                      />
+                    </label>
+                    <div class="sc-row">
+                      <label class="sc-field">
+                        <span>循环次数（0/1 = 单次）</span>
+                        <input
+                          class="input mono"
+                          type="number"
+                          min="0"
+                          max="100"
+                          value={st.loopCount ?? 0}
+                          oninput={(e) => updateStep(st.id, { loopCount: Number(e.currentTarget.value) || 0 })}
+                          placeholder="0"
+                        />
+                      </label>
+                      <label class="sc-field">
+                        <span>下标变量名</span>
+                        <input
+                          class="input mono"
+                          value={st.indexVar ?? ""}
+                          oninput={(e) => updateStep(st.id, { indexVar: e.currentTarget.value })}
+                          placeholder="index"
+                          spellcheck="false"
+                        />
+                      </label>
+                    </div>
+                    <div class="sc-row">
+                      <label class="sc-field sc-grow">
+                        <span>ForEach 数据（JSON 数组或 {'{{变量}}'}，设置后优先于循环次数）</span>
+                        <input
+                          class="input mono"
+                          value={st.forEach ?? ""}
+                          oninput={(e) => updateStep(st.id, { forEach: e.currentTarget.value })}
+                          placeholder={'["A","B"] 或 {{items}}'}
+                          spellcheck="false"
+                        />
+                      </label>
+                      <label class="sc-field">
+                        <span>当前项变量名</span>
+                        <input
+                          class="input mono"
+                          value={st.itemVar ?? ""}
+                          oninput={(e) => updateStep(st.id, { itemVar: e.currentTarget.value })}
+                          placeholder="item"
+                          spellcheck="false"
+                        />
+                      </label>
+                    </div>
+                    <p class="sc-hint">执行顺序：先判断条件，不满足则跳过本步骤；再按 ForEach（或循环次数）重复执行，循环变量仅在本步骤内有效。</p>
+                  </div>
+                {/if}
               </div>
             {/each}
           </div>
@@ -1607,6 +1792,101 @@
     align-items: center;
     gap: var(--sp-1);
     flex-shrink: 0;
+  }
+  /* P1-4：拖拽、变体、条件 / 循环控制 */
+  .step-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    border-radius: var(--r-md);
+  }
+  .step-block.dragging {
+    opacity: 0.5;
+  }
+  .step-block.dragover .step {
+    border-color: var(--accent-border);
+    box-shadow: inset 0 2px 0 0 var(--accent);
+  }
+  .drag-dots {
+    flex-shrink: 0;
+    cursor: grab;
+    color: var(--text-faint);
+    font-size: 11px;
+    line-height: 1;
+    letter-spacing: -2px;
+    user-select: none;
+    padding-right: 2px;
+  }
+  .step:active .drag-dots {
+    cursor: grabbing;
+  }
+  .step-ctrl-sum {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-top: 2px;
+    font-size: var(--text-2xs);
+    color: var(--accent-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .step-variant {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px 4px 34px;
+  }
+  .sv-lbl {
+    flex-shrink: 0;
+    font-size: var(--text-2xs);
+    color: var(--text-dim);
+  }
+  .sv-sel {
+    flex: 1;
+    min-width: 0;
+    max-width: 260px;
+  }
+  .step-ctrl {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-left: 26px;
+    padding: 8px 10px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--surface-1);
+  }
+  .sc-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sc-field {
+    flex: 1;
+    min-width: 110px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .sc-field.sc-grow {
+    flex: 2;
+    min-width: 180px;
+  }
+  .sc-field > span {
+    font-size: var(--text-2xs);
+    color: var(--text-dim);
+  }
+  .sc-field .input {
+    height: 28px;
+    padding: 0 8px;
+    font-size: var(--text-xs);
+  }
+  .sc-hint {
+    margin: 0;
+    font-size: var(--text-2xs);
+    line-height: var(--lh-base);
+    color: var(--text-faint);
   }
   .step-switch {
     margin-right: var(--sp-2);

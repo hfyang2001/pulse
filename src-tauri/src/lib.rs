@@ -1,27 +1,35 @@
 mod auth;
+mod backup;
 mod cases;
+mod changelog;
 mod cli;
 mod codegen;
 mod commands;
 mod commands_c;
 mod commands_d;
 mod commands_e;
+mod commands_f;
 mod cookies;
 mod db;
 mod docs_c;
 mod error;
+mod favorites;
+mod folder_cfg;
 mod http;
 mod importexport;
+mod js_engine;
 mod json_engine;
 mod mem_opt;
 mod mock;
 mod models;
 mod netclient;
 mod package;
+mod realtime;
 mod runner;
 mod scheduler;
 mod schema_check;
 mod script;
+mod secret;
 mod selftest;
 mod search;
 mod state;
@@ -78,6 +86,7 @@ pub fn run() {
             commands::save_interface,
             commands::delete_interface,
             commands::search_interfaces,
+            changelog::list_interface_changes,
             commands::list_environments,
             commands::save_environment,
             commands::delete_environment,
@@ -95,6 +104,8 @@ pub fn run() {
             selftest::get_selftest_image,
             selftest::export_selftest_html,
             selftest::export_selftest_csv,
+            selftest::import_selftest_from_run,
+            selftest::import_selftest_report,
             selftest::read_selftest_git_info,
             commands::send_request,
             commands::cancel_request,
@@ -135,6 +146,7 @@ pub fn run() {
             commands_c::list_common_responses,
             commands_c::save_common_response,
             commands_c::delete_common_response,
+            commands_c::list_common_response_refs,
             commands_c::list_response_examples,
             commands_c::save_response_example,
             commands_c::delete_response_example,
@@ -167,6 +179,7 @@ pub fn run() {
             commands_d::stop_mock_server,
             commands_d::get_mock_status,
             commands_d::list_mock_logs,
+            commands_d::preview_mock_rule,
             commands_e::list_project_cases,
             commands_e::export_run_junit,
             commands_e::list_scenarios,
@@ -182,6 +195,22 @@ pub fn run() {
             commands_e::list_common_scripts,
             commands_e::save_common_script,
             commands_e::delete_common_script,
+            commands_f::list_history_page,
+            commands_f::clear_history_filtered,
+            commands_f::list_favorites,
+            commands_f::save_favorite,
+            commands_f::delete_favorite,
+            commands_f::get_folder_config,
+            commands_f::save_folder_config,
+            commands_f::open_popout_window,
+            commands_f::list_backups,
+            commands_f::restore_database,
+            commands_f::relaunch_app,
+            commands_f::export_full_backup,
+            commands_f::import_full_backup,
+            realtime::start_realtime,
+            realtime::stop_realtime,
+            realtime::send_realtime_message,
         ])
         .run(context)
         .expect("error while running Pulse");

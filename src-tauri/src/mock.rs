@@ -1,4 +1,5 @@
-//! Phase D: 本地 Mock 服务（仅监听 127.0.0.1），规则匹配、模板响应、延迟与请求日志。
+//! Phase D/P2-1: 本地 Mock 服务（仅监听 127.0.0.1），规则匹配、模板响应、数据生成、延迟与请求日志。
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -19,6 +20,52 @@ fn default_true() -> bool {
     true
 }
 
+/// Mock 响应数据生成规则（P2-1）：针对响应体 JSON 的某个路径，按模式生成每次不同的值。
+/// 例：`data.orderId` 用 sequence（流水号递增）、`status` 用 enum（固定枚举里随机）、
+/// `channel` 用 fixed（固定不变）、`data.createdAt` 用 now、`data.user.name` 用 faker。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GenRule {
+    /// JSON 路径：如 data.orderId / data.items[*].sku / $.status
+    pub path: String,
+    /// fixed | enum | sequence | randomInt | randomFloat | faker | now | uuid | template
+    pub mode: String,
+    /// fixed / template 的值，或 faker 的类型（name/phone/email/...）
+    pub value: String,
+    /// enum 的候选值列表（可为 JSON 字面量或普通字符串）
+    pub values: Vec<String>,
+    /// sequence 起始值 / 步长 / 前缀 / 格式（格式支持 {n} 占位）
+    pub start: f64,
+    pub step: f64,
+    pub prefix: String,
+    pub format: String,
+    /// randomInt / randomFloat 范围与小数位数
+    pub min: f64,
+    pub max: f64,
+    pub digits: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for GenRule {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            mode: "fixed".into(),
+            value: String::new(),
+            values: Vec::new(),
+            start: 1.0,
+            step: 1.0,
+            prefix: String::new(),
+            format: String::new(),
+            min: 0.0,
+            max: 100.0,
+            digits: 2,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MockRule {
@@ -35,7 +82,7 @@ pub struct MockRule {
     pub match_headers: Vec<KV>,
     pub status_code: i64,
     pub headers: Vec<KV>,
-    /// 响应体模板：支持 {{$timestamp}} / {{$randomInt}} / {{$uuid}} 等动态变量
+    /// 响应体模板 / JSON 骨架：static 下支持 {{$timestamp}} 等模板变量；smart 下作为字段结构骨架
     pub body: String,
     pub delay_ms: i64,
     #[serde(default = "default_true")]
@@ -43,6 +90,11 @@ pub struct MockRule {
     pub sort_order: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 响应生成模式：static（静态模板） | smart（JSON 字段规则生成） | script（JS 脚本生成）
+    pub gen_mode: String,
+    pub gen_rules: Vec<GenRule>,
+    /// gen_mode=script 时的 JS 脚本：可 return 字符串/对象；可用 request、faker()、seq()
+    pub script: String,
 }
 
 impl Default for MockRule {
@@ -63,6 +115,9 @@ impl Default for MockRule {
             sort_order: 0,
             created_at: 0,
             updated_at: 0,
+            gen_mode: "static".into(),
+            gen_rules: Vec::new(),
+            script: String::new(),
         }
     }
 }
@@ -91,12 +146,13 @@ pub struct MockLogEntry {
 
 // ===================== 规则 CRUD =====================
 
-const RULE_COLUMNS: &str = "id, project_id, name, method, path, match_query, match_headers, status_code, headers, body, delay_ms, enabled, sort_order, created_at, updated_at";
+const RULE_COLUMNS: &str = "id, project_id, name, method, path, match_query, match_headers, status_code, headers, body, delay_ms, enabled, sort_order, created_at, updated_at, gen_mode, gen_rules, script";
 
 fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<MockRule> {
     let match_headers_raw: String = row.get(6)?;
     let headers_raw: String = row.get(8)?;
     let enabled: i64 = row.get(11)?;
+    let gen_rules_raw: String = row.get(16)?;
     Ok(MockRule {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -113,7 +169,41 @@ fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<MockRule> {
         sort_order: row.get(12)?,
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
+        gen_mode: row.get::<_, String>(15).unwrap_or_else(|_| "static".into()),
+        gen_rules: serde_json::from_str(&gen_rules_raw).unwrap_or_default(),
+        script: row.get(17).unwrap_or_default(),
     })
+}
+
+fn normalize_gen_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smart" => "smart".into(),
+        "script" => "script".into(),
+        _ => "static".into(),
+    }
+}
+
+fn clean_gen_rules(rules: &[GenRule]) -> Vec<GenRule> {
+    rules
+        .iter()
+        .map(|r| {
+            let mut g = r.clone();
+            g.path = g.path.trim().to_string();
+            g.mode = g.mode.trim().to_ascii_lowercase();
+            if g.mode.is_empty() {
+                g.mode = "fixed".into();
+            }
+            g.values = g.values.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            g.prefix = g.prefix.trim().to_string();
+            g.format = g.format.trim().to_string();
+            g.digits = g.digits.min(6);
+            if g.mode == "sequence" && g.step == 0.0 {
+                g.step = 1.0;
+            }
+            g
+        })
+        .filter(|g| !g.path.is_empty())
+        .collect()
 }
 
 pub fn list_rules(conn: &Connection, project_id: &str) -> PulseResult<Vec<MockRule>> {
@@ -165,6 +255,11 @@ pub fn save_rule(conn: &Connection, mut rule: MockRule, now: i64) -> PulseResult
     rule.headers = clean_kvs(&rule.headers);
     rule.status_code = rule.status_code.clamp(100, 599);
     rule.delay_ms = rule.delay_ms.clamp(0, 60_000);
+    rule.gen_mode = normalize_gen_mode(&rule.gen_mode);
+    rule.gen_rules = clean_gen_rules(&rule.gen_rules);
+    if rule.script.chars().count() > 200_000 {
+        return Err(PulseError::BadInput("Mock 脚本不能超过 200000 个字符".into()));
+    }
 
     rule.id = rule.id.trim().to_string();
     if rule.id.is_empty() {
@@ -185,9 +280,10 @@ pub fn save_rule(conn: &Connection, mut rule: MockRule, now: i64) -> PulseResult
     }
     let match_headers_json = serde_json::to_string(&rule.match_headers).map_err(|e| PulseError::Json(e.to_string()))?;
     let headers_json = serde_json::to_string(&rule.headers).map_err(|e| PulseError::Json(e.to_string()))?;
+    let gen_rules_json = serde_json::to_string(&rule.gen_rules).map_err(|e| PulseError::Json(e.to_string()))?;
     conn.execute(
-        "INSERT INTO mock_rules (id, project_id, name, method, path, match_query, match_headers, status_code, headers, body, delay_ms, enabled, sort_order, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        "INSERT INTO mock_rules (id, project_id, name, method, path, match_query, match_headers, status_code, headers, body, delay_ms, enabled, sort_order, created_at, updated_at, gen_mode, gen_rules, script)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(id) DO UPDATE SET
            project_id = excluded.project_id,
            name = excluded.name,
@@ -202,7 +298,10 @@ pub fn save_rule(conn: &Connection, mut rule: MockRule, now: i64) -> PulseResult
            enabled = excluded.enabled,
            sort_order = excluded.sort_order,
            created_at = excluded.created_at,
-           updated_at = excluded.updated_at",
+           updated_at = excluded.updated_at,
+           gen_mode = excluded.gen_mode,
+           gen_rules = excluded.gen_rules,
+           script = excluded.script",
         params![
             rule.id,
             rule.project_id,
@@ -218,15 +317,390 @@ pub fn save_rule(conn: &Connection, mut rule: MockRule, now: i64) -> PulseResult
             if rule.enabled { 1i64 } else { 0i64 },
             rule.sort_order,
             rule.created_at,
-            rule.updated_at
+            rule.updated_at,
+            rule.gen_mode,
+            gen_rules_json,
+            rule.script
         ],
     )?;
+    // 规则更新后重置该规则的自增序列，避免旧计数影响预览/新期望
+    clear_rule_sequences(&rule.id);
     Ok(rule)
 }
 
 pub fn delete_rule(conn: &Connection, id: &str) -> PulseResult<()> {
     conn.execute("DELETE FROM mock_rules WHERE id = ?1", params![id])?;
+    clear_rule_sequences(id);
     Ok(())
+}
+
+// ===================== 数据生成（P2-1） =====================
+
+/// 自增序列计数（内存态）：键为 `ruleId::path`，跨请求保持递增，让「请求流水」类字段连续变化。
+static SEQUENCES: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 取下一个序列号：首次返回 start，之后每次 +step；新规则保存/删除时清理对应键。
+pub fn next_sequence(key: &str, start: i64, step: i64) -> i64 {
+    let mut guard = SEQUENCES.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = guard.get(key).copied().unwrap_or(start);
+    let inc = if step == 0 { 1 } else { step };
+    guard.insert(key.to_string(), cur.saturating_add(inc));
+    cur
+}
+
+fn clear_rule_sequences(rule_id: &str) {
+    if rule_id.is_empty() {
+        return;
+    }
+    let prefix = format!("{rule_id}::");
+    let mut guard = SEQUENCES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|k, _| !k.starts_with(&prefix));
+}
+
+/// 预览时的序列快照：预览结束后恢复，避免点一次「预览」消耗真实流水号。
+struct SeqSnapshot(HashMap<String, i64>);
+impl SeqSnapshot {
+    /// 复制当前计数作为预览起点：预览从真实流水号继续演示，结束后由 Drop 恢复原计数。
+    fn take() -> Self {
+        let guard = SEQUENCES.lock().unwrap_or_else(|e| e.into_inner());
+        Self(guard.clone())
+    }
+}
+impl Drop for SeqSnapshot {
+    fn drop(&mut self) {
+        let mut guard = SEQUENCES.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = std::mem::take(&mut self.0);
+    }
+}
+
+fn rand_u64() -> u64 {
+    let b = *Uuid::new_v4().as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+fn pick<'a>(list: &'a [&'a str]) -> &'a str {
+    list[(rand_u64() as usize) % list.len()]
+}
+
+const FAKE_SURNAMES: &[&str] = &["张", "王", "李", "赵", "刘", "陈", "杨", "黄", "周", "吴", "徐", "孙", "马", "朱", "胡", "郭", "何", "林"];
+const FAKE_GIVEN: &[&str] = &["伟", "芳", "娜", "敏", "静", "强", "磊", "军", "洋", "勇", "艳", "杰", "涛", "明", "超", "秀英", "晓明", "思远", "雨桐", "子涵", "浩然", "嘉怡"];
+const FAKE_CITIES: &[&str] = &["北京", "上海", "广州", "深圳", "杭州", "成都", "南京", "武汉", "西安", "苏州", "重庆", "天津", "长沙", "郑州", "青岛"];
+const FAKE_COMPANY_PREFIX: &[&str] = &["华宇", "星河", "云帆", "智联", "恒通", "博远", "盛达", "嘉禾", "中科", "启明", "远航", "微光"];
+const FAKE_COMPANY_SUFFIX: &[&str] = &["科技有限公司", "信息技术有限公司", "网络科技有限公司", "数据服务有限公司", "供应链管理有限公司"];
+const FAKE_STREETS: &[&str] = &["人民路", "建设大道", "中山路", "解放街", "科技路", "滨江大道", "学院路", "工业园一路"];
+const FAKE_WORDS: &[&str] = &["order", "stock", "user", "payment", "channel", "goods", "coupon", "member", "logistics"];
+const FAKE_DOMAINS: &[&str] = &["example.com", "demo.local", "pulse.dev", "test.io"];
+
+/// Faker 风格字段值生成（纯本地，无需联网）；返回的 JSON 值类型与字段语义匹配。
+pub fn faker_value(kind: &str, _format: &str) -> serde_json::Value {
+    let k = kind.trim().to_ascii_lowercase();
+    match k.as_str() {
+        "name" | "cname" | "姓名" => serde_json::json!(format!("{}{}", pick(FAKE_SURNAMES), pick(FAKE_GIVEN))),
+        "firstname" | "surname" | "姓" => serde_json::json!(pick(FAKE_SURNAMES)),
+        "phone" | "mobile" | "手机号" => {
+            let prefix = pick(&["138", "139", "150", "158", "159", "186", "188", "177", "133", "199"]);
+            let tail = format!("{:08}", rand_u64() % 100_000_000);
+            serde_json::json!(format!("{prefix}{tail}"))
+        }
+        "email" | "邮箱" => {
+            let name = format!("{}{}", pick(FAKE_WORDS), rand_u64() % 9000 + 1000);
+            serde_json::json!(format!("{name}@{}", pick(FAKE_DOMAINS)))
+        }
+        "idcard" | "身份证" => {
+            let region = pick(&["110101", "310101", "440301", "330101", "510101", "320101"]);
+            let year = 1970 + (rand_u64() % 35);
+            let month = 1 + (rand_u64() % 12);
+            let day = 1 + (rand_u64() % 28);
+            let seq = 100 + (rand_u64() % 900);
+            let check = b"10X98765432"[(rand_u64() % 11) as usize];
+            serde_json::json!(format!("{region}{year:04}{month:02}{day:02}{seq:03}{}", check as char))
+        }
+        "company" | "公司" => serde_json::json!(format!("{}{}{}", pick(FAKE_CITIES), pick(FAKE_COMPANY_PREFIX), pick(FAKE_COMPANY_SUFFIX))),
+        "city" | "城市" => serde_json::json!(pick(FAKE_CITIES)),
+        "address" | "地址" => serde_json::json!(format!("{}{}{}{}号", pick(FAKE_CITIES), pick(FAKE_STREETS), "", rand_u64() % 800 + 1)),
+        "word" | "单词" => serde_json::json!(pick(FAKE_WORDS)),
+        "sentence" | "句子" => serde_json::json!(format!("{} {} {}", pick(FAKE_WORDS), pick(FAKE_WORDS), pick(FAKE_WORDS))),
+        "bool" | "boolean" | "布尔" => serde_json::json!(rand_u64() % 2 == 0),
+        "int" | "integer" | "整数" => serde_json::json!((rand_u64() % 1000) as i64),
+        "color" | "颜色" => serde_json::json!(format!("#{:06x}", rand_u64() % 0xFF_FFFF)),
+        "ip" => serde_json::json!(format!("{}.{}.{}.{}", 10, 10 + rand_u64() % 200, rand_u64() % 255, 1 + rand_u64() % 254)),
+        "domain" | "域名" => serde_json::json!(pick(FAKE_DOMAINS)),
+        "url" => serde_json::json!(format!("https://{}/{}/{}", pick(FAKE_DOMAINS), pick(FAKE_WORDS), rand_u64() % 9000 + 1000)),
+        "date" | "日期" => {
+            let days = (rand_u64() % 365) as i64;
+            serde_json::json!((chrono::Local::now() - chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
+        }
+        "datetime" | "时间" => {
+            let secs = (rand_u64() % 30 * 86_400) as i64;
+            serde_json::json!((chrono::Local::now() - chrono::Duration::seconds(secs)).format("%Y-%m-%d %H:%M:%S").to_string())
+        }
+        "time" => {
+            let secs = (rand_u64() % 86_400) as i64;
+            serde_json::json!((chrono::Local::now() - chrono::Duration::seconds(secs)).format("%H:%M:%S").to_string())
+        }
+        "timestamp" | "时间戳" => serde_json::json!(chrono::Utc::now().timestamp_millis()),
+        "uuid" => serde_json::json!(Uuid::new_v4().to_string()),
+        _ => serde_json::json!(pick(FAKE_WORDS)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PathSeg {
+    Key(String),
+    Index(usize),
+    Wildcard,
+}
+
+/// 解析生成规则的 JSON 路径：支持 `data.items[*].orderId`、`items[0].sku`、`$.status`、`items[].id`。
+fn parse_gen_path(raw: &str) -> Vec<PathSeg> {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix('$') {
+        text = rest;
+    }
+    let mut segs = Vec::new();
+    let mut chars = text.chars().peekable();
+    let mut buf = String::new();
+    let flush_key = |buf: &mut String, segs: &mut Vec<PathSeg>| {
+        let k = buf.trim().to_string();
+        buf.clear();
+        if !k.is_empty() {
+            segs.push(PathSeg::Key(k));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '.' => flush_key(&mut buf, &mut segs),
+            '[' => {
+                flush_key(&mut buf, &mut segs);
+                let mut inner = String::new();
+                for c2 in chars.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                    inner.push(c2);
+                }
+                let token = inner.trim();
+                if token == "*" || token.is_empty() {
+                    segs.push(PathSeg::Wildcard);
+                } else if let Ok(idx) = token.parse::<usize>() {
+                    segs.push(PathSeg::Index(idx));
+                } else {
+                    segs.push(PathSeg::Key(token.trim_matches(|c| c == '\'' || c == '"').to_string()));
+                }
+            }
+            other => buf.push(other),
+        }
+    }
+    flush_key(&mut buf, &mut segs);
+    segs
+}
+
+fn apply_gen_path(node: &mut serde_json::Value, segs: &[PathSeg], value_fn: &mut dyn FnMut() -> serde_json::Value) {
+    if segs.is_empty() {
+        *node = value_fn();
+        return;
+    }
+    match &segs[0] {
+        PathSeg::Key(k) => {
+            if let Some(map) = node.as_object_mut() {
+                if segs.len() == 1 && !map.contains_key(k) {
+                    map.insert(k.clone(), value_fn());
+                } else if let Some(child) = map.get_mut(k) {
+                    apply_gen_path(child, &segs[1..], value_fn);
+                }
+            }
+        }
+        PathSeg::Index(i) => {
+            if let Some(arr) = node.as_array_mut() {
+                if let Some(child) = arr.get_mut(*i) {
+                    apply_gen_path(child, &segs[1..], value_fn);
+                }
+            }
+        }
+        PathSeg::Wildcard => {
+            if let Some(arr) = node.as_array_mut() {
+                for child in arr.iter_mut() {
+                    apply_gen_path(child, &segs[1..], value_fn);
+                }
+            }
+        }
+    }
+}
+
+fn parse_literal_or_string(raw: &str) -> serde_json::Value {
+    let t = raw.trim();
+    if t.is_empty() {
+        return serde_json::Value::String(String::new());
+    }
+    match serde_json::from_str::<serde_json::Value>(t) {
+        Ok(v) => v,
+        Err(_) => serde_json::Value::String(raw.to_string()),
+    }
+}
+
+fn gen_rule_value(rule_id: &str, g: &GenRule, method: &str, path: &str, query: &str) -> serde_json::Value {
+    let mode = g.mode.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        // 固定值：支持直接写数字/布尔/JSON，否则按字符串
+        "fixed" => parse_literal_or_string(&g.value),
+        "enum" => {
+            let vals: Vec<&String> = g.values.iter().filter(|s| !s.trim().is_empty()).collect();
+            if vals.is_empty() {
+                serde_json::Value::String(String::new())
+            } else {
+                parse_literal_or_string(vals[(rand_u64() as usize) % vals.len()])
+            }
+        }
+        "sequence" => {
+            let start = if g.start != 0.0 { g.start.round() as i64 } else { 1 };
+            let step = if g.step != 0.0 { g.step.round() as i64 } else { 1 };
+            let key = format!("{rule_id}::{}", g.path.trim());
+            let n = next_sequence(&key, start, step);
+            if g.prefix.is_empty() && g.format.is_empty() {
+                serde_json::json!(n)
+            } else if g.format.contains("{n}") {
+                serde_json::json!(g.format.replace("{n}", &n.to_string()))
+            } else {
+                serde_json::json!(format!("{}{}", g.prefix, n))
+            }
+        }
+        "randomint" | "random_int" => {
+            let (lo, hi) = if g.max >= g.min { (g.min.round() as i64, g.max.round() as i64) } else { (0, 100) };
+            let span = (hi - lo + 1).max(1) as u64;
+            serde_json::json!(lo + (rand_u64() % span) as i64)
+        }
+        "randomfloat" | "random_float" => {
+            let (lo, hi) = if g.max > g.min { (g.min, g.max) } else { (0.0, 100.0) };
+            let r = (rand_u64() % 1_000_000) as f64 / 1_000_000.0;
+            let digits = g.digits.min(6);
+            let p = 10f64.powi(digits as i32);
+            serde_json::json!((( (lo + (hi - lo) * r) * p).round()) / p)
+        }
+        "faker" => faker_value(&g.value, &g.format),
+        "now" => match g.format.trim().to_ascii_lowercase().as_str() {
+            "s" | "seconds" | "秒" => serde_json::json!(chrono::Utc::now().timestamp()),
+            "iso" => serde_json::json!(chrono::Utc::now().to_rfc3339()),
+            _ => serde_json::json!(chrono::Utc::now().timestamp_millis()),
+        },
+        "uuid" => serde_json::json!(Uuid::new_v4().to_string()),
+        "template" => serde_json::json!(render_template(&g.value, method, path, query)),
+        _ => parse_literal_or_string(&g.value),
+    }
+}
+
+fn run_mock_script(
+    source: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &[(String, String)],
+    req_body: &str,
+) -> Result<String, String> {
+    let query_obj: serde_json::Map<String, serde_json::Value> = parse_query(query)
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .collect();
+    let header_list: Vec<serde_json::Value> = headers
+        .iter()
+        .map(|(k, v)| serde_json::json!({ "key": k, "value": v }))
+        .collect();
+    let req_json = serde_json::json!({
+        "method": method,
+        "path": path,
+        "query": query_obj,
+        "queryString": query,
+        "headers": header_list,
+        "body": req_body,
+    });
+    let wrapped = format!(
+        "(function() {{\nvar request = {req_json};\nfunction faker(kind, format) {{ return JSON.parse(__pulseHostCall('mock_faker', [String(kind || ''), String(format || '')])); }}\nfunction seq(key, start, step) {{ return Number(__pulseHostCall('seq', [String(key || 'seq'), Number(start || 1), Number(step || 1)])); }}\nvar __mock_out = (function() {{\n{source}\n}})();\nif (__mock_out !== undefined && __mock_out !== null) {{ pm.variables.set('__mock_body', typeof __mock_out === 'string' ? __mock_out : JSON.stringify(__mock_out)); }}\n}})();"
+    );
+    let payload = serde_json::json!({
+        "stage": "mock",
+        "script": wrapped,
+        "request": {
+            "method": method,
+            "url": if query.is_empty() { path.to_string() } else { format!("{path}?{query}") },
+            "headers": headers.iter().map(|(k, v)| serde_json::json!({ "key": k, "value": v })).collect::<Vec<_>>(),
+            "body": req_body,
+        },
+        "response": null,
+        "variables": {},
+        "envVars": {},
+        "globalVars": {},
+    });
+    let text = crate::js_engine::run(&payload).map_err(|e| e.to_string())?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("脚本结果解析失败：{e}"))?;
+    let body = parsed
+        .get("variables")
+        .and_then(|v| v.get("__mock_body"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if body.is_empty() {
+        return Err("Mock 脚本没有返回数据：请 return 字符串/对象，或手动 pm.variables.set('__mock_body', ...)".into());
+    }
+    Ok(body)
+}
+
+/// 根据规则的生成模式产出本次请求的响应体。
+pub fn render_rule_body(
+    rule: &MockRule,
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &[(String, String)],
+    req_body: &str,
+) -> String {
+    match rule.gen_mode.as_str() {
+        "smart" => {
+            // 先展开请求上下文模板，再按字段规则改写 JSON 中的对应路径
+            let raw = render_template(&rule.body, method, path, query);
+            let mut value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(_) => return raw,
+            };
+            for g in &rule.gen_rules {
+                if !g.enabled || g.path.trim().is_empty() {
+                    continue;
+                }
+                let segs = parse_gen_path(&g.path);
+                if segs.is_empty() {
+                    continue;
+                }
+                let mut f = || gen_rule_value(&rule.id, g, method, path, query);
+                apply_gen_path(&mut value, &segs, &mut f);
+            }
+            serde_json::to_string(&value).unwrap_or(raw)
+        }
+        "script" => match run_mock_script(&rule.script, method, path, query, headers, req_body) {
+            Ok(body) => body,
+            Err(msg) => serde_json::json!({ "mockScriptError": msg }).to_string(),
+        },
+        _ => render_template(&rule.body, method, path, query),
+    }
+}
+
+/// 预览：按当前规则连续生成 count 份响应体（不消耗真实流水号；用于编辑规则时即时查看变化）。
+pub fn preview_rule(rule: &MockRule, count: u32) -> Vec<String> {
+    let _snap = SeqSnapshot::take();
+    let n = count.clamp(1, 20);
+    let method = if rule.method.trim().is_empty() || rule.method.eq_ignore_ascii_case("ANY") {
+        "GET".to_string()
+    } else {
+        rule.method.trim().to_ascii_uppercase()
+    };
+    let path = if rule.path.trim().is_empty() { "/".to_string() } else { rule.path.trim().to_string() };
+    let query = rule.match_query.trim().to_string();
+    let headers: Vec<(String, String)> = rule
+        .match_headers
+        .iter()
+        .filter(|kv| kv.enabled && !kv.key.trim().is_empty())
+        .map(|kv| (kv.key.trim().to_string(), kv.value.clone()))
+        .collect();
+    (0..n)
+        .map(|_| render_rule_body(rule, &method, &path, &query, &headers, ""))
+        .collect()
 }
 
 // ===================== 运行时状态 =====================
@@ -700,7 +1174,7 @@ async fn handle_connection(
             Ok(_) => {}
         }
     }
-    let _ = &body_buf;
+    let req_body_text = String::from_utf8_lossy(&body_buf).to_string();
 
     let (raw_path, query): (String, String) = if target.starts_with("http://") || target.starts_with("https://") {
         match url::Url::parse(target) {
@@ -731,7 +1205,7 @@ async fn handle_connection(
                 }
             }
             let status = rule.status_code.clamp(100, 599) as u16;
-            let rendered = render_template(&rule.body, &method, &path, &query);
+            let rendered = render_rule_body(rule, &method, &path, &query, &headers, &req_body_text);
             // 204 / 304 不发送正文
             let body = if status == 204 || status == 304 { String::new() } else { rendered };
             let hs = build_response_headers(&rule.headers, &body);
@@ -1199,5 +1673,86 @@ mod tests {
         assert!(err.to_string().contains("端口"), "{err}");
         let err = start("  ", 18080, Vec::new()).await.unwrap_err();
         assert!(err.to_string().contains("项目"), "{err}");
+    }
+
+    #[test]
+    fn smart_generation_keeps_fixed_enum_and_increments_sequence() {
+        let rule = MockRule {
+            id: "r1".into(),
+            project_id: "p1".into(),
+            name: "订单流水".into(),
+            body: r#"{"code":0,"data":{"orderId":"","status":"","channel":"","amount":0,"createdAt":0,"items":[{"itemNo":"","title":""}]}}"#.into(),
+            gen_mode: "smart".into(),
+            gen_rules: vec![
+                GenRule { path: "data.orderId".into(), mode: "sequence".into(), prefix: "ORD".into(), start: 1001.0, step: 1.0, ..Default::default() },
+                GenRule { path: "data.status".into(), mode: "enum".into(), values: vec!["PAID".into(), "WAIT_PAY".into()], ..Default::default() },
+                GenRule { path: "data.channel".into(), mode: "fixed".into(), value: "APP".into(), ..Default::default() },
+                GenRule { path: "data.amount".into(), mode: "randomInt".into(), min: 1.0, max: 3.0, ..Default::default() },
+                GenRule { path: "data.createdAt".into(), mode: "now".into(), format: "s".into(), ..Default::default() },
+                GenRule { path: "data.items[*].itemNo".into(), mode: "sequence".into(), prefix: "ITEM-".into(), start: 1.0, ..Default::default() },
+                GenRule { path: "data.items[*].title".into(), mode: "faker".into(), value: "word".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        clear_rule_sequences("r1");
+        let a = render_rule_body(&rule, "GET", "/api/order", "", &[], "");
+        let b = render_rule_body(&rule, "GET", "/api/order", "", &[], "");
+        let va: serde_json::Value = serde_json::from_str(&a).unwrap();
+        let vb: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(va["data"]["orderId"], "ORD1001");
+        assert_eq!(vb["data"]["orderId"], "ORD1002");
+        // 固定字段与枚举：channel 永远不变，status 只能落在枚举内
+        assert_eq!(va["data"]["channel"], "APP");
+        assert_eq!(vb["data"]["channel"], "APP");
+        let s = va["data"]["status"].as_str().unwrap();
+        assert!(s == "PAID" || s == "WAIT_PAY", "{s}");
+        assert!(va["data"]["amount"].is_i64());
+        assert!(va["data"]["createdAt"].as_i64().unwrap() > 1_600_000_000);
+        // 数组通配：每个元素独立递增
+        assert_eq!(va["data"]["items"][0]["itemNo"], "ITEM-1");
+        assert!(va["data"]["items"][0]["title"].is_string());
+        // 预览连续生成且不消耗真实序列
+        let preview = preview_rule(&rule, 3);
+        assert_eq!(preview.len(), 3);
+        assert!(preview[0].contains("ORD1003"), "{}", preview[0]);
+        // 预览后真实序列保持不变：下一次实际渲染仍是 1003
+        let c = render_rule_body(&rule, "GET", "/api/order", "", &[], "");
+        assert!(c.contains("ORD1003"), "{c}");
+        clear_rule_sequences("r1");
+    }
+
+    #[test]
+    fn script_generation_supports_faker_seq_and_request_context() {
+        let rule = MockRule {
+            id: "r2".into(),
+            project_id: "p1".into(),
+            body: String::new(),
+            gen_mode: "script".into(),
+            script: r#"
+var no = seq('r2-no', 500, 2);
+return {
+  orderNo: 'S' + no,
+  status: (request.query && request.query.paid === '1') ? 'PAID' : 'NEW',
+  user: faker('name'),
+  method: request.method,
+  fixed: 'X'
+};
+"#
+            .into(),
+            ..Default::default()
+        };
+        clear_rule_sequences("r2");
+        let out1 = render_rule_body(&rule, "POST", "/api/order", "paid=1", &[], "");
+        let out2 = render_rule_body(&rule, "POST", "/api/order", "", &[], "");
+        let v1: serde_json::Value = serde_json::from_str(&out1).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(v1["orderNo"], "S500");
+        assert_eq!(v2["orderNo"], "S502");
+        assert_eq!(v1["status"], "PAID");
+        assert_eq!(v2["status"], "NEW");
+        assert_eq!(v1["fixed"], "X");
+        assert_eq!(v1["method"], "POST");
+        assert!(v1["user"].as_str().map(|s| !s.is_empty()).unwrap_or(false), "{v1}");
+        clear_rule_sequences("r2");
     }
 }

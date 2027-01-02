@@ -44,8 +44,20 @@ pub struct ResponseExample {
     pub body: String,
     #[serde(default)]
     pub schema_json: String,
+    /// 引用的公共响应 ID（非空时状态码 / Content-Type / 报文随公共响应自动同步）
+    #[serde(default)]
+    pub common_ref: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CommonResponseRefItem {
+    pub example_id: String,
+    pub interface_id: String,
+    pub interface_name: String,
+    pub example_name: String,
 }
 
 const DEFAULT_CONTENT_TYPE: &str = "application/json";
@@ -424,11 +436,18 @@ pub fn list_common_responses(conn: &Connection, project_id: &str) -> PulseResult
     Ok(out)
 }
 
+pub fn get_common_response(conn: &Connection, id: &str) -> PulseResult<CommonResponse> {
+    let sql = format!("{COMMON_RESP_SELECT} WHERE id = ?1");
+    conn.query_row(&sql, params![id.trim()], row_to_common_response)
+        .map_err(|_| PulseError::NotFound(format!("公共响应不存在：{id}")))
+}
+
 pub fn save_common_response(conn: &Connection, resp: CommonResponse, now: i64) -> PulseResult<CommonResponse> {
     let project_id = validate_project_id(&resp.project_id)?;
     let name = validate_name(&resp.name)?;
     let status_code = validate_status_code(resp.status_code)?;
     let content_type = normalize_content_type(&resp.content_type);
+    let body = resp.body;
     let id = new_id(&resp.id);
     let old_created: Option<i64> = conn
         .query_row("SELECT created_at FROM common_responses WHERE id = ?1", params![id], |r| r.get(0))
@@ -444,29 +463,55 @@ pub fn save_common_response(conn: &Connection, resp: CommonResponse, now: i64) -
            content_type = excluded.content_type,
            body = excluded.body,
            updated_at = excluded.updated_at",
-        params![id, project_id, name, status_code, content_type, resp.body, created_at, now],
+        params![&id, &project_id, &name, status_code, &content_type, &body, created_at, now],
     )?;
-    Ok(CommonResponse {
-        id,
-        project_id,
-        name,
-        status_code,
-        content_type,
-        body: resp.body,
-        created_at,
-        updated_at: now,
-    })
+    // 级联同步：引用该公共响应的参考响应更新状态码 / Content-Type / 报文；
+    // 旧字段结构可能已与新报文不一致，清空后可在界面重新由报文生成。
+    conn.execute(
+        "UPDATE response_examples SET status_code = ?1, content_type = ?2, body = ?3, schema_json = '', updated_at = ?4
+         WHERE common_ref = ?5 AND project_id = ?6",
+        params![status_code, &content_type, &body, now, &id, &project_id],
+    )?;
+    Ok(CommonResponse { id, project_id, name, status_code, content_type, body, created_at, updated_at: now })
 }
 
 pub fn delete_common_response(conn: &Connection, id: &str) -> PulseResult<()> {
+    // 删除前解除引用并保留当前报文快照，避免引用方内容突然丢失
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE response_examples SET common_ref = '', updated_at = ?1 WHERE common_ref = ?2",
+        params![now, id.trim()],
+    )?;
     conn.execute("DELETE FROM common_responses WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+pub fn list_common_response_refs(conn: &Connection, project_id: &str, common_id: &str) -> PulseResult<Vec<CommonResponseRefItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT re.id, re.interface_id, COALESCE(i.name, ''), re.name
+         FROM response_examples re LEFT JOIN interfaces i ON i.id = re.interface_id
+         WHERE re.project_id = ?1 AND re.common_ref = ?2
+         ORDER BY i.name COLLATE NOCASE ASC, re.created_at ASC",
+    )?;
+    let rows = stmt.query_map(params![project_id.trim(), common_id.trim()], |r| {
+        Ok(CommonResponseRefItem {
+            example_id: r.get(0)?,
+            interface_id: r.get(1)?,
+            interface_name: r.get(2)?,
+            example_name: r.get(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
 }
 
 // ---------- 响应示例 ----------
 
 const EXAMPLE_SELECT: &str =
-    "SELECT id, project_id, interface_id, name, status_code, content_type, body, created_at, updated_at, schema_json FROM response_examples ";
+    "SELECT id, project_id, interface_id, name, status_code, content_type, body, created_at, updated_at, schema_json, common_ref FROM response_examples ";
 
 fn row_to_example(row: &Row<'_>) -> rusqlite::Result<ResponseExample> {
     Ok(ResponseExample {
@@ -480,6 +525,7 @@ fn row_to_example(row: &Row<'_>) -> rusqlite::Result<ResponseExample> {
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
         schema_json: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        common_ref: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
     })
 }
 
@@ -505,16 +551,29 @@ pub fn save_response_example(conn: &Connection, example: ResponseExample, now: i
     let interface = db::get_interface(conn, &interface_id)?;
     let project_id = interface.project_id;
     let name = validate_name(&example.name)?;
-    let status_code = validate_status_code(example.status_code)?;
-    let content_type = normalize_content_type(&example.content_type);
+    let common_ref = example.common_ref.trim().to_string();
+    // 绑定公共响应时，状态码 / Content-Type / 报文以公共响应为准，避免本地与引用源不一致
+    let (status_code, content_type, body) = if common_ref.is_empty() {
+        (
+            validate_status_code(example.status_code)?,
+            normalize_content_type(&example.content_type),
+            example.body,
+        )
+    } else {
+        let common = get_common_response(conn, &common_ref)?;
+        if common.project_id != project_id {
+            return Err(PulseError::BadInput("公共响应不属于当前项目".into()));
+        }
+        (common.status_code, common.content_type, common.body)
+    };
     let id = new_id(&example.id);
     let old_created: Option<i64> = conn
         .query_row("SELECT created_at FROM response_examples WHERE id = ?1", params![id], |r| r.get(0))
         .optional()?;
     let created_at = old_created.unwrap_or(now);
     conn.execute(
-        "INSERT INTO response_examples (id, project_id, interface_id, name, status_code, content_type, body, created_at, updated_at, schema_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO response_examples (id, project_id, interface_id, name, status_code, content_type, body, created_at, updated_at, schema_json, common_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(id) DO UPDATE SET
            project_id = excluded.project_id,
            interface_id = excluded.interface_id,
@@ -523,8 +582,9 @@ pub fn save_response_example(conn: &Connection, example: ResponseExample, now: i
            content_type = excluded.content_type,
            body = excluded.body,
            updated_at = excluded.updated_at,
-           schema_json = excluded.schema_json",
-        params![id, project_id, interface_id, name, status_code, content_type, example.body, created_at, now, example.schema_json],
+           schema_json = excluded.schema_json,
+           common_ref = excluded.common_ref",
+        params![&id, &project_id, &interface_id, &name, status_code, &content_type, &body, created_at, now, &example.schema_json, &common_ref],
     )?;
     Ok(ResponseExample {
         id,
@@ -533,8 +593,9 @@ pub fn save_response_example(conn: &Connection, example: ResponseExample, now: i
         name,
         status_code,
         content_type,
-        body: example.body,
+        body,
         schema_json: example.schema_json,
+        common_ref,
         created_at,
         updated_at: now,
     })
@@ -913,6 +974,106 @@ mod tests {
         assert!(ex.schema_json.contains("creditNo"));
         let list = list_response_examples(&conn, "i1").unwrap();
         assert!(list.iter().any(|e| e.schema_json.contains("creditNo")));
+    }
+
+    #[test]
+    fn common_response_reference_cascades_and_unbinds_on_delete() {
+        let conn = setup();
+        add_interface(&conn, "i1", "p1");
+        add_interface(&conn, "i_p2", "p2");
+
+        let common = save_common_response(
+            &conn,
+            CommonResponse {
+                project_id: "p1".into(),
+                name: "通用成功".into(),
+                status_code: 200,
+                content_type: "application/json".into(),
+                body: r#"{"code":0,"data":{}}"#.into(),
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+        let other_common = save_common_response(
+            &conn,
+            CommonResponse { project_id: "p2".into(), name: "P2响应".into(), status_code: 200, body: "{}".into(), ..Default::default() },
+            100,
+        )
+        .unwrap();
+
+        // 绑定引用时以公共响应内容为准（忽略请求里过期的状态码/报文）
+        let bound = save_response_example(
+            &conn,
+            ResponseExample {
+                project_id: "p1".into(),
+                interface_id: "i1".into(),
+                name: "分页成功".into(),
+                status_code: 500,
+                body: "stale".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                common_ref: common.id.clone(),
+                ..Default::default()
+            },
+            150,
+        )
+        .unwrap();
+        assert_eq!(bound.common_ref, common.id);
+        assert_eq!(bound.status_code, 200);
+        assert_eq!(bound.body, r#"{"code":0,"data":{}}"#);
+        assert!(bound.schema_json.contains("object"));
+
+        // 跨项目引用公共响应应拒绝
+        let cross = save_response_example(
+            &conn,
+            ResponseExample {
+                project_id: "p1".into(),
+                interface_id: "i_p2".into(),
+                name: "跨项目".into(),
+                status_code: 200,
+                common_ref: common.id.clone(),
+                ..Default::default()
+            },
+            160,
+        );
+        assert!(matches!(cross, Err(PulseError::BadInput(ref m)) if m.contains("不属于当前项目")));
+
+        // 引用关系可反查
+        let refs = list_common_response_refs(&conn, "p1", &common.id).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].interface_id, "i1");
+        assert_eq!(refs[0].example_name, "分页成功");
+
+        // 修改公共响应：引用方状态码 / 报文同步，旧字段结构清空避免陈旧
+        let updated_common = save_common_response(
+            &conn,
+            CommonResponse {
+                id: common.id.clone(),
+                project_id: "p1".into(),
+                name: "通用成功 V2".into(),
+                status_code: 201,
+                content_type: "application/json".into(),
+                body: r#"{"code":0,"data":{"list":[]}}"#.into(),
+                ..Default::default()
+            },
+            200,
+        )
+        .unwrap();
+        let after = list_response_examples(&conn, "i1").unwrap().into_iter().find(|e| e.id == bound.id).unwrap();
+        assert_eq!(after.status_code, 201);
+        assert!(after.body.contains("\"list\""));
+        assert!(after.schema_json.is_empty());
+        assert_eq!(after.common_ref, updated_common.id);
+
+        // 删除公共响应：解除引用但保留当前报文快照
+        delete_common_response(&conn, &common.id).unwrap();
+        let snapshot = list_response_examples(&conn, "i1").unwrap().into_iter().find(|e| e.id == bound.id).unwrap();
+        assert!(snapshot.common_ref.is_empty());
+        assert!(snapshot.body.contains("\"list\""));
+        assert!(list_common_response_refs(&conn, "p1", &common.id).unwrap().is_empty());
+
+        // 其他项目的公共响应不受影响
+        assert_eq!(get_common_response(&conn, &other_common.id).unwrap().name, "P2响应");
     }
 }
 

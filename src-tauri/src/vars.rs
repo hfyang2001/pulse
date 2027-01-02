@@ -36,6 +36,9 @@ pub struct Variable {
     pub description: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 敏感变量：界面默认掩码显示，导出时可剔除
+    #[serde(default)]
+    pub secret: bool,
     pub sort_order: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -52,6 +55,7 @@ impl Default for Variable {
             value: String::new(),
             description: String::new(),
             enabled: true,
+            secret: false,
             sort_order: 0,
             created_at: 0,
             updated_at: 0,
@@ -73,7 +77,7 @@ pub struct ProjectCommon {
 }
 
 const VAR_SELECT: &str =
-    "SELECT id, project_id, scope, owner_id, key, value, description, enabled, sort_order, created_at, updated_at FROM variables ";
+    "SELECT id, project_id, scope, owner_id, key, value, description, enabled, sort_order, created_at, updated_at, secret FROM variables ";
 
 fn row_to_variable(row: &Row<'_>) -> rusqlite::Result<Variable> {
     Ok(Variable {
@@ -88,6 +92,7 @@ fn row_to_variable(row: &Row<'_>) -> rusqlite::Result<Variable> {
         sort_order: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
+        secret: row.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -193,8 +198,8 @@ pub fn save_variable(conn: &Connection, variable: Variable, now: i64) -> PulseRe
     };
 
     conn.execute(
-        "INSERT INTO variables (id, project_id, scope, owner_id, key, value, description, enabled, sort_order, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "INSERT INTO variables (id, project_id, scope, owner_id, key, value, description, enabled, secret, sort_order, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
            project_id = excluded.project_id,
            scope = excluded.scope,
@@ -203,6 +208,7 @@ pub fn save_variable(conn: &Connection, variable: Variable, now: i64) -> PulseRe
            value = excluded.value,
            description = excluded.description,
            enabled = excluded.enabled,
+           secret = excluded.secret,
            sort_order = excluded.sort_order,
            updated_at = excluded.updated_at",
         params![
@@ -214,6 +220,7 @@ pub fn save_variable(conn: &Connection, variable: Variable, now: i64) -> PulseRe
             variable.value,
             variable.description,
             if variable.enabled { 1 } else { 0 },
+            if variable.secret { 1 } else { 0 },
             sort_order,
             created_at,
             now
@@ -1221,6 +1228,7 @@ pub fn apply_common_params(conn: &Connection, project_id: &str, payload: &mut Re
             value: kv.value.clone(),
             description: "公共参数".into(),
             enabled: true,
+            secret: kv.secret,
         });
     }
 
@@ -1278,6 +1286,7 @@ pub fn apply_common_params(conn: &Connection, project_id: &str, payload: &mut Re
                 value: combined,
                 description: "公共参数".into(),
                 enabled: true,
+                secret: true,
             });
         }
     }
@@ -1325,7 +1334,17 @@ fn random_u128() -> u128 {
     Uuid::new_v4().as_u128()
 }
 
-/// 内置动态变量（$timestamp / $timestampMs / $uuid / $randomInt / $date / $isoDate / $randomString / $randomFloat / $randomBool / $randomColor）。
+/// 把 Faker 生成的 JSON 标量转成变量替换用的字符串。
+fn faker_text(kind: &str) -> Option<String> {
+    match crate::mock::faker_value(kind, "") {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// 内置动态变量：时间/随机基础变量 + Mock/Faker 类型变量（UUID、数值、姓名、邮箱、地址、城市、公司、URL、IP 等）。
 pub fn builtin_var(name: &str) -> Option<String> {
     match name {
         "$timestamp" => Some(chrono::Utc::now().timestamp().to_string()),
@@ -1350,6 +1369,23 @@ pub fn builtin_var(name: &str) -> Option<String> {
         }
         "$randomBool" => Some(if random_u128() % 2 == 0 { "true".into() } else { "false".into() }),
         "$randomColor" => Some(format!("#{:06x}", random_u128() % 0x100_0000)),
+        // Mock / Faker 类型变量（与数据模型 Mock 下拉、接口入参「插入动态值」共用同一套 token）
+        "$name" | "$cname" => faker_text("name"),
+        "$phone" | "$mobile" => faker_text("phone"),
+        "$email" => faker_text("email"),
+        "$address" => faker_text("address"),
+        "$city" => faker_text("city"),
+        "$company" => faker_text("company"),
+        "$word" => faker_text("word"),
+        "$sentence" => faker_text("sentence"),
+        "$url" => faker_text("url"),
+        "$ip" => faker_text("ip"),
+        "$domain" => faker_text("domain"),
+        "$idCard" => faker_text("idcard"),
+        "$datetime" => faker_text("datetime"),
+        "$time" => faker_text("time"),
+        "$integer" | "$int" => faker_text("integer"),
+        "$boolean" | "$bool" => faker_text("bool"),
         _ => None,
     }
 }
@@ -1601,7 +1637,7 @@ mod tests {
         .unwrap();
         save_var(&conn, "global", "", "x", "global");
         // disabled 环境变量
-        add_env(&conn, "e1", vec![KV { key: "x".into(), value: "env".into(), description: String::new(), enabled: false }, KV::pair("", "empty")]);
+        add_env(&conn, "e1", vec![KV { key: "x".into(), value: "env".into(), description: String::new(), enabled: false, secret: false }, KV::pair("", "empty")]);
         // disabled 目录变量
         save_variable(
             &conn,
@@ -1611,8 +1647,8 @@ mod tests {
         .unwrap();
         // disabled 临时变量
         let temp = vec![
-            KV { key: "x".into(), value: "temp".into(), description: String::new(), enabled: false },
-            KV { key: " ".into(), value: "blank".into(), description: String::new(), enabled: true },
+            KV { key: "x".into(), value: "temp".into(), description: String::new(), enabled: false, secret: false },
+            KV { key: " ".into(), value: "blank".into(), description: String::new(), enabled: true, secret: false },
         ];
         let map = resolve_for_request(&conn, Some("p1"), Some("e1"), Some("f1"), &temp).unwrap();
         assert_eq!(map.get("x").unwrap(), "global");
@@ -1694,15 +1730,15 @@ mod tests {
                     KV::pair("page", "1"),
                     KV::pair("q", "common"),
                     KV::pair("size", "10"),
-                    KV { key: "off".into(), value: "x".into(), description: String::new(), enabled: false },
+                    KV { key: "off".into(), value: "x".into(), description: String::new(), enabled: false, secret: false },
                     KV::pair("token", "{{my token}}"),
                 ],
                 headers: vec![
                     KV::pair("X-Common", "1"),
                     KV::pair("X-Override", "common"),
-                    KV { key: "X-Disabled".into(), value: "d".into(), description: String::new(), enabled: false },
+                    KV { key: "X-Disabled".into(), value: "d".into(), description: String::new(), enabled: false, secret: false },
                 ],
-                cookies: vec![KV::pair("sid", "abc"), KV::pair("theme", "dark"), KV { key: "off".into(), value: "1".into(), description: String::new(), enabled: false }],
+                cookies: vec![KV::pair("sid", "abc"), KV::pair("theme", "dark"), KV { key: "off".into(), value: "1".into(), description: String::new(), enabled: false, secret: false }],
                 updated_at: 0,
             },
             10,
@@ -1819,6 +1855,20 @@ mod tests {
             assert!(c.starts_with('#'));
             assert!(c[1..].chars().all(|ch| ch.is_ascii_hexdigit()));
         }
+        // Mock/Faker 类型变量
+        let email = builtin_var("$email").unwrap();
+        assert!(email.contains('@') && email.contains('.'), "email={email}");
+        assert!(!builtin_var("$name").unwrap().is_empty());
+        assert!(builtin_var("$phone").unwrap().chars().all(|c| c.is_ascii_digit()));
+        assert!(!builtin_var("$address").unwrap().is_empty());
+        assert!(!builtin_var("$city").unwrap().is_empty());
+        assert!(!builtin_var("$company").unwrap().is_empty());
+        assert!(builtin_var("$url").unwrap().starts_with("https://"));
+        assert_eq!(builtin_var("$ip").unwrap().split('.').count(), 4);
+        assert!(builtin_var("$idCard").unwrap().chars().count() == 18);
+        assert!(builtin_var("$datetime").unwrap().contains(' '));
+        assert!(builtin_var("$integer").unwrap().parse::<i64>().is_ok());
+        assert!(matches!(builtin_var("$boolean").unwrap().as_str(), "true" | "false"));
         let date = builtin_var("$date").unwrap();
         assert_eq!(date.len(), 10);
         assert_eq!(date.matches('-').count(), 2);

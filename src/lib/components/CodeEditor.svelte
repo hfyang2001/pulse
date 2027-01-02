@@ -4,6 +4,7 @@
   import type { Compartment, Extension } from "@codemirror/state";
   import type { CompletionContext } from "@codemirror/autocomplete";
   import Icon from "./Icon.svelte";
+  import { app } from "../store.svelte";
 
   interface Props {
     value: string;
@@ -23,6 +24,9 @@
   let langComp: Compartment | null = null;
   let destroyed = false;
   let currentLang = "";
+  // 用户是否主动定位过光标：未定位过时「插入动态值」默认追加到末尾，避免插到 JSON 开头破坏结构
+  let userPlacedCursor = false;
+  let suppressCursorTrack = false;
 
   /** {{变量}} 补全源：挂到各语言的 autocomplete 数据源上，与语言默认补全共存（不再覆盖默认补全）。 */
   function varCompletion(ctx: CompletionContext) {
@@ -62,6 +66,11 @@
     }
     if (key === "text" || key === "plain") {
       return [];
+    }
+    // 开启「兼容带注释的 JSON」：JSON 编辑器切到 JS 语法高亮以正确着色 // 与 /* */ 注释（发送前后端会移除注释）
+    if (app.settings?.jsonComments) {
+      const jm = await import("@codemirror/lang-javascript");
+      return [jm.javascript(), jm.javascriptLanguage.data.of({ autocomplete: varExt })];
     }
     const m = await import("@codemirror/lang-json");
     return [m.json(), m.jsonLanguage.data.of({ autocomplete: varExt })];
@@ -188,6 +197,7 @@
         theme,
         langComp.of(langExt),
         viewMod.EditorView.updateListener.of((u) => {
+          if (u.selectionSet && !suppressCursorTrack) userPlacedCursor = true;
           if (!u.docChanged) return;
           if (destroyed) return;
           onChange(u.state.doc.toString());
@@ -211,6 +221,43 @@
     view = null;
   });
 
+  /** 在当前光标 / 选区处插入文本（供请求 Body「插入动态值」菜单调用）；未定位过光标时追加到末尾。 */
+  export function insertAtCursor(text: string) {
+    if (!ready || !view) {
+      onChange(value + text);
+      return;
+    }
+    const sel = view.state.selection.main;
+    const docLen = view.state.doc.length;
+    const appendAtEnd = !userPlacedCursor && docLen > 0;
+    const from = appendAtEnd ? docLen : sel.from;
+    const to = appendAtEnd ? docLen : sel.to;
+    view.dispatch({
+      changes: { from, to, insert: text },
+      selection: { anchor: from + text.length },
+      scrollIntoView: true,
+    });
+    view.focus();
+  }
+
+  // 设置中切换「支持带注释的 JSON」时，实时切换当前 JSON 编辑器的高亮语言
+  $effect(() => {
+    const comments = app.settings?.jsonComments;
+    void comments;
+    if (!ready) return;
+    untrack(() => {
+      if (!view || !langComp || (lang !== "json" && currentLang !== "json")) return;
+      void loadLangSupport("json", varCompletion as never)
+        .then((ext) => {
+          if (destroyed || !view || !langComp) return;
+          view.dispatch({ effects: langComp.reconfigure(ext) });
+        })
+        .catch(() => {
+          /* ignore */
+        });
+    });
+  });
+
   // Sync external value changes (formatting / history restore) and language switches.
   $effect(() => {
     const v = value;
@@ -221,7 +268,9 @@
       if (!viewNow) return;
       const doc = viewNow.state.doc.toString();
       if (v !== doc) {
+        suppressCursorTrack = true;
         viewNow.dispatch({ changes: { from: 0, to: doc.length, insert: v } });
+        suppressCursorTrack = false;
       }
       if (l !== currentLang && langComp) {
         currentLang = l;

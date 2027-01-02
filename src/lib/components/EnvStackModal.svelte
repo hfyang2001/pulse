@@ -691,7 +691,7 @@
               {#if editingOvId === env.id}
                 <div class="ov-editor">
                   <input class="input input-sm" bind:value={editOvName} aria-label="编辑覆盖名称" />
-                  <KVEditor rows={editOvVars} onChange={() => {}} />
+                  <KVEditor rows={editOvVars} allowSecret={true} onChange={() => {}} />
                   <div class="ov-ed-btns">
                     <button type="button" class="btn btn-primary btn-sm" onclick={() => void saveOvEdit()}>保存覆盖</button>
                     <button type="button" class="btn btn-ghost btn-sm" onclick={() => (editingOvId = null)}>取消</button>
@@ -716,7 +716,7 @@
             {#if kvDirty}<span class="kv-dirty">有未保存修改</span>{/if}
             <button type="button" class="btn btn-primary btn-sm" data-testid="save-kv-btn" disabled={!kvDirty || kvSaving} onclick={() => void saveKvRows()}>{kvSaving ? "保存中…" : "保存这些变量"}</button>
           </div>
-          <KVEditor rows={kvRows} showDescription={true} onChange={() => (kvDirty = true)} />
+          <KVEditor rows={kvRows} allowSecret={true} showDescription={true} onChange={() => (kvDirty = true)} />
 
           <div class="static-vars-box">
             <div class="sv-title">旧版静态入口地址（关闭「IP+端口表」模式时使用，变量名 gatewayUrl / directUrl / sidecarUrl）</div>
